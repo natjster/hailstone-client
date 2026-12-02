@@ -178,6 +178,12 @@ std::string_view update_platform() {
 #  else
     return "";
 #  endif
+#elif defined(__ANDROID__)
+#  if defined(__aarch64__)
+    return "android-arm64";
+#  else
+    return "";
+#  endif
 #elif defined(__linux__)
 #  if defined(__aarch64__)
     return "linux-arm64";

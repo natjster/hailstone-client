@@ -27,7 +27,8 @@ std::string lower(std::string_view s) {
 constexpr std::array kRefused{".exe", ".dll", ".so",  ".dylib", ".com", ".bat", ".cmd", ".ps1", ".sh", ".asi",
                               ".flt", ".lua", ".py",  ".js",    ".vbs", ".scr", ".msi", ".jar", ".app"};
 constexpr std::array kLibraries{".dll", ".so", ".dylib"};
-constexpr std::array kPlatforms{"windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"};
+constexpr std::array kPlatforms{"windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64",
+                                "android-arm64"};
 
 #if defined(_WIN32)
 constexpr std::string_view kLibrary = ".dll";
@@ -35,6 +36,10 @@ constexpr std::string_view kLibrary = ".dll";
 #elif defined(__APPLE__)
 constexpr std::string_view kLibrary = ".dylib";
 #define HAILSTONE_OS "macos"
+#elif defined(__ANDROID__)
+// Android does not load desktop Linux .so binaries; only Lua scripts, UI packs, and assets are accepted.
+constexpr std::string_view kLibrary = "";
+#define HAILSTONE_OS "android"
 #else
 constexpr std::string_view kLibrary = ".so";
 #define HAILSTONE_OS "linux"

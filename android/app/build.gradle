@@ -36,7 +36,6 @@ android {
                           '-DHAILSTONE_BROWSER=OFF',
                           '-DHAILSTONE_ACTORS_ZMQ=OFF',
                           '-DHAILSTONE_M2=OFF',
-                          '-DHAILSTONE_UPDATE_KEY=',
                           "-DHAILSTONE_ANDROID_SDL_JAVA_DIR=${sdlJavaDir.absolutePath.replace('\\', '/')}",
                           "-DHAILSTONE_ANDROID_SHADER_STAGE_DIR=${shaderStageDir.absolutePath.replace('\\', '/')}"
             }

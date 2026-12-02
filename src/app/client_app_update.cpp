@@ -24,7 +24,11 @@ void ClientApp::start_updater() {
     login_view_.project_page = default_project_page();
     n.check = "off";
     if (!opts_.updates) {
+#ifdef __ANDROID__
+        n.off_reason = "Android APK build";
+#else
         n.off_reason = opts_.box_child ? "a box set's window (the first window updates)" : "a test run";
+#endif
         return;
     }
     n.message = opts_.update_note;

@@ -936,10 +936,14 @@ int main(int argc, char** argv) {
             // A box set's other windows leave updates and add-ons to the first window, which waits for them to quit
             // before it installs (app/updater.h kBoxChildArg).
 #ifdef __ANDROID__
+            // APK updates are distributed as APKs, not desktop zip self-updates, while the Add-on Store runs normally.
             c.updates = false;
+            c.addons =
+                app::run_has_updates(opts.frames + opts.bench_frames, !opts.screenshot.empty(), opts.box_child);
 #else
             c.updates =
                 app::run_has_updates(opts.frames + opts.bench_frames, !opts.screenshot.empty(), opts.box_child);
+            c.addons = c.updates;
 #endif
             c.box_child = opts.box_child;
             c.no_enter = opts.no_enter;
