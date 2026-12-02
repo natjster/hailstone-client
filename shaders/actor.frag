@@ -8,6 +8,10 @@
 #include "preview_alpha.glsl"
 #include "zone_surface.glsl"
 
+#ifdef ACTOR_OPAQUE_EARLY_Z
+layout(early_fragment_tests) in;
+#endif
+
 layout(push_constant) uniform Push {
     mat4 view_proj;
     vec4 fog_color; // a: fog density
@@ -148,6 +152,9 @@ void main() {
     if ((surface.slots.z & 16u) != 0u)
         tex.rgb = surface_coverage_color(tex.rgb, texture(textures[surface.slots.w], v_uv * surface.params.w).rgb);
     float out_alpha;
+#ifdef ACTOR_OPAQUE_EARLY_Z
+    out_alpha = tex.a * pc.fog.w;
+#else
     // A cut-out's alpha grows with the mip level sampled (not the original's): the smaller levels average its thin
     // parts below the test's reference, and a model made of them (the Iksar skeleton SKI, Chroma at 192/255, whose
     // DXT5 alpha is no strict cut-out to keep coverage for) faded to specks a few dozen units away.
@@ -155,6 +162,7 @@ void main() {
         ? tex.a * (1.0 + max(textureQueryLod(textures[colour_slot], v_uv).x, 0.0) * 0.25)
         : tex.a;
     if (!alpha_test(test_alpha, pc.fog.z, pc.fog.w, out_alpha)) discard;
+#endif
 #ifdef HAILSTONE_PREVIEW
     // Alpha-to-coverage accepts some samples; their stored alpha must be 1 so resolving does not square coverage.
     // This separate shader variant never combines SampleMask with fixed-function alpha-to-coverage.

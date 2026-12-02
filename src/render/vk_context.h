@@ -227,11 +227,11 @@ public:
     // Returns nullopt when nothing can be drawn this frame (minimised, resizing).
     std::optional<FrameInfo> begin_frame(const glm::vec4& clear_color);
     std::optional<FrameInfo> begin_frame_commands();
-    void begin_scene(const FrameInfo& frame, const glm::vec4& clear_color);
+    void begin_scene(const FrameInfo& frame, const glm::vec4& clear_color, bool will_split = true);
     void begin_overlay(const FrameInfo& frame);
-    // Copies the scene's colour and depth so far (the opaque world) for the water to refract and reflect, then goes
-    // on rendering into the scene target. At most once per frame, inside the scene.
-    void begin_translucent(const FrameInfo& frame);
+    // Copies the scene's colour (when `copy_color` is true) and depth so far (the opaque world) for water or
+    // depth-reading translucent effects, then goes on rendering into the scene target. At most once per frame.
+    void begin_translucent(const FrameInfo& frame, bool copy_color = true);
     // Snapshot opaque-world depth for projectors before actors are drawn. The
     // later translucent split can refresh both opaque color and depth.
     bool begin_depth_projectors(const FrameInfo& frame);
@@ -420,6 +420,8 @@ public:
     // The pipeline cache every pipeline is made with: read from cache/pipelines.bin when the device is made and
     // written back when the context goes (render/pipeline_cache.h).
     VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
+    // Persists the pipeline cache to disk if its driver blob grew since the last load or save.
+    void flush_pipeline_cache();
     // The scene's depth the post pass reads (the resolved one under MSAA), in shader-read layout from begin_overlay to
     // the end of the frame, and the nearest-clamped sampler for it: the name plates test their text against it.
     VkImageView overlay_depth_view() const { return (depth_resolved_.image ? depth_resolved_ : depth_).view; }
@@ -521,9 +523,14 @@ private:
     void create_point_shadow_map(std::uint32_t size, std::uint32_t slots);
     void destroy_point_shadow_map();
     void write_water_descriptors();
-    void begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm::vec4& clear_color);
-    bool copy_opaque_scene(const FrameInfo& frame, bool copy_color);
+    void begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm::vec4& clear_color, bool will_split);
+    bool copy_opaque_scene(const FrameInfo& frame, bool copy_color, bool more_splits = false);
     bool scene_secondary_ = false; // set_scene_secondary
+    bool water_color_ready_ = false;
+    bool water_depth_ready_ = false;
+    bool ao_ready_ = false;
+    bool bloom_ready_ = false;
+    bool temporal_initialized_ = false;
 
     platform::Window& window_;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -552,6 +559,7 @@ private:
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     PipelineCacheDevice cache_device_;
     std::filesystem::path pipeline_cache_path_;
+    std::size_t pipeline_cache_saved_size_ = 0;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchain_format_ = VK_FORMAT_UNDEFINED;

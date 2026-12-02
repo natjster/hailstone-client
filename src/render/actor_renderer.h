@@ -616,6 +616,11 @@ private:
     std::array<VkDescriptorSet, VkContext::kFramesInFlight> sets_{};
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipelines_[3]{};
+    // Solid opaque variant (actor_opaque.frag.spv) with layout(early_fragment_tests), no discard or alphaToCoverage.
+    VkPipeline opaque_early_z_pipeline_ = VK_NULL_HANDLE;
+    // Depth-only (vertex-only, stageCount = 1) shadow pipeline for solid non-cutout actor parts.
+    VkPipeline solid_shadow_pipeline_ = VK_NULL_HANDLE;
+    std::vector<std::size_t> opaque_order_;
     VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
     VkPipeline silhouette_pipeline_ = VK_NULL_HANDLE; // draw_silhouette
     glm::vec3 shadow_from_{0.0f};

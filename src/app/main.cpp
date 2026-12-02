@@ -1602,10 +1602,17 @@ int main(int argc, char** argv) {
             vk.gpu_mark(*f, "sky prepare (clouds)");
             // The plain camera first: begin_scene hands it to the scene's shaders for their own motion.
             if (zone_renderer) vk.set_temporal_view(camera.view(), camera.projection(width, height, draw_view.far_plane));
+            const bool need_water_color = zone_renderer && opts.modern && zone_renderer->has_water();
+            const bool need_translucent =
+                need_water_color ||
+                (zone_renderer && opts.modern &&
+                 ((zone_particles && !zone_particles->empty()) || (fire_renderer && !opts.fires.empty()) ||
+                  (bolt_renderer && !bolt_pieces.empty()) || (fx_renderer && fx_particles && !fx_particles->emitters().empty())));
             vk.begin_scene(*f, glm::vec4(water_color                                               ? *water_color
                                          : opts.modern && render::horizon_open_below(zone->name) ? render::open_sky_below(render::daylight(sky_hour, true, moon_phase, blood_moon).to_sun)
                                                                                                  : view.fog_color,
-                                         1.0f));
+                                         1.0f),
+                           need_translucent);
             if (zone_renderer && opts.modern) {
                 vk.set_ao_view(camera.ao_view(width, height, draw_view.far_plane));
                 if (zone_renderer->horizon_build() != zone_fog_build) {
@@ -1670,7 +1677,7 @@ int main(int argc, char** argv) {
                     // Before the colour copy (water reflects the sky) and every translucent draw.
                     if (!background_first) draw_background();
                     vk.gpu_mark(*f, "sky");
-                    vk.begin_translucent(*f);
+                    if (need_translucent) vk.begin_translucent(*f, need_water_color);
                     zone_renderer->draw(*f, vp, camera.position, draw_view, t, render::ZonePhase::Translucent);
                     vk.gpu_mark(*f, "depth copy, translucent");
                 } else {
@@ -1731,6 +1738,7 @@ int main(int argc, char** argv) {
                     plate.color = IM_COL32(255, 0, 255, 255);
                     plate_layer->draw(plate);
                 }
+                plate_layer->end();
                 plate_ui->render(*f);
             }
             if (ui_layer) ui_layer->render(*f);

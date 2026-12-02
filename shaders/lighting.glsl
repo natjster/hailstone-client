@@ -112,6 +112,11 @@ vec3 point_light(PointLightGpu l, vec3 p, vec3 n, float wrap) {
 
 // Display (sRGB) values to linear: textures, vertex colours, the fog colour and the classic results are stored that
 // way; the scene target is linear (render/vk_context.h).
+float to_linear_f(float c) {
+    c = max(c, 0.0);
+    return c > 0.04045 ? pow((c + 0.055) / 1.055, 2.4) : c / 12.92;
+}
+
 vec3 to_linear(vec3 c) {
     c = max(c, vec3(0.0));
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
@@ -124,7 +129,7 @@ vec3 to_linear(vec3 c) {
 vec3 baked_to_linear(vec3 c) {
     c = max(c, vec3(0.0));
     float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    vec3 kept = c * (to_linear(vec3(y)).r / max(y, 1e-4));
+    vec3 kept = c * (to_linear_f(y) / max(y, 1e-4));
     return mix(to_linear(c), kept, 0.7);
 }
 
@@ -271,7 +276,7 @@ vec4 point_shadow_clip(vec3 d, uint face, float scale, float radius) {
 // (color.w, render::point_shadow_keys; 0 none), -1 for none. Two lights in one spot share a key and so a cube; a
 // moving light's entry has none.
 int point_shadow_keyed(vec4 slots[8], vec4 params, float key) {
-    if (key <= 0.0) return -1;
+    if (key <= 0.0 || params.x < 0.5) return -1;
     int count = int(params.x + 0.5);
     for (int i = 0; i < count; ++i)
         if (slots[i].z == key) return i;

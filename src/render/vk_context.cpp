@@ -715,6 +715,7 @@ void VkContext::create_device() {
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.shaderDemoteToHelperInvocation = VK_TRUE; // required in 1.3; glslc emits it for discard
+    f13.maintenance4 = VK_TRUE; // required in 1.3; enables LocalSizeId if emitted by newer shader compilers
     VkPhysicalDeviceVulkan12Features& f12 = features.f12;
     f12.runtimeDescriptorArray = VK_TRUE;
     f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE; // nonuniformEXT in zone.frag and particle.frag
@@ -840,27 +841,36 @@ void VkContext::create_pipeline_cache() {
     std::memcpy(cache_device_.uuid.data(), props.pipelineCacheUUID, cache_device_.uuid.size());
     pipeline_cache_path_ = platform::pipeline_cache_file();
     std::vector<std::byte> data = load_pipeline_cache(pipeline_cache_path_, cache_device_);
+    pipeline_cache_saved_size_ = data.size();
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = data.size();
     info.pInitialData = data.empty() ? nullptr : data.data();
     if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS && !data.empty()) {
         log::warn("pipeline cache {}: the driver refused it; starting empty", pipeline_cache_path_.string());
+        pipeline_cache_saved_size_ = 0;
         info.initialDataSize = 0;
         info.pInitialData = nullptr;
         if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS) pipeline_cache_ = VK_NULL_HANDLE;
     }
 }
 
-void VkContext::save_pipeline_cache_file() {
+void VkContext::flush_pipeline_cache() {
     if (!pipeline_cache_) return;
     std::size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || size == 0) return;
+    if (size == pipeline_cache_saved_size_) return;
     std::vector<std::byte> data(size);
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return;
     data.resize(size);
-    if (!save_pipeline_cache(pipeline_cache_path_, data, cache_device_))
+    if (save_pipeline_cache(pipeline_cache_path_, data, cache_device_)) {
+        pipeline_cache_saved_size_ = size;
+        log::info("pipeline cache {}: saved {} bytes", pipeline_cache_path_.string(), size);
+    } else {
         log::warn("could not write the pipeline cache {}", pipeline_cache_path_.string());
+    }
 }
+
+void VkContext::save_pipeline_cache_file() { flush_pipeline_cache(); }
 
 void VkContext::create_swapchain(VkSwapchainKHR old, const VkSurfaceCapabilitiesKHR* known_caps) {
     VkSurfaceCapabilitiesKHR caps;
@@ -1006,6 +1016,10 @@ VkRect2D VkContext::scene_area() const {
 }
 
 void VkContext::create_scene_targets() {
+    water_color_ready_ = false;
+    water_depth_ready_ = false;
+    ao_ready_ = false;
+    bloom_ready_ = false;
     scene_area_ = scene_area();
     view_extent_ = scene_area_.extent;
     scene_extent_ = scaled_extent(view_extent_, scene_options_.render_scale);
@@ -1858,7 +1872,7 @@ std::optional<FrameInfo> VkContext::begin_frame(const glm::vec4& clear_color) {
     return frame;
 }
 
-void VkContext::begin_scene(const FrameInfo& frame, const glm::vec4& clear_color) {
+void VkContext::begin_scene(const FrameInfo& frame, const glm::vec4& clear_color, bool will_split) {
     opaque_depth_snapshot_ready_ = false;
     VkCommandBuffer cmd = frame.cmd;
     // The scene target is shared by the frames in flight: the previous frame's post pass read it.
@@ -1882,12 +1896,20 @@ void VkContext::begin_scene(const FrameInfo& frame, const glm::vec4& clear_color
     prepare_depth(depth_.image, depth_sync.attachment);
     if (depth_resolved_.image) prepare_depth(depth_resolved_.image, depth_sync.sampled);
 
-    // begin_translucent's copies are read only after it writes them; until then their contents do not matter.
-    for (VkImage copy : {water_color_.image, water_depth_.image})
-        image_barrier(cmd, copy, copy == water_depth_.image ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    // begin_translucent's copies stay in SHADER_READ_ONLY_OPTIMAL across frames once initialized; only transition
+    // from UNDEFINED on the first frame after scene-target creation.
+    if (!water_color_ready_) {
+        image_barrier(cmd, water_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        water_color_ready_ = true;
+    }
+    if (!water_depth_ready_) {
+        image_barrier(cmd, water_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        water_depth_ready_ = true;
+    }
     // The object motion and the reactive mask (under scene_motion()): the previous frame's prep pass read them.
     for (const Image* extra : {&object_motion_, &reactive_})
         if (extra->image)
@@ -1895,8 +1917,11 @@ void VkContext::begin_scene(const FrameInfo& frame, const glm::vec4& clear_color
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, kColorStages, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                           VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    write_temporal_block(cmd);
-    begin_scene_rendering(cmd, false, clear_color);
+    if (object_motion_.image || !temporal_initialized_) {
+        write_temporal_block(cmd);
+        temporal_initialized_ = true;
+    }
+    begin_scene_rendering(cmd, false, clear_color, will_split);
     scene_open_ = true;
 }
 
@@ -1933,34 +1958,39 @@ void VkContext::write_temporal_block(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-void VkContext::begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm::vec4& clear_color) {
+void VkContext::begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm::vec4& clear_color, bool will_split) {
     auto linear = [](float c) {
         return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
     };
+    // Discard multisampled tile attachments whenever this rendering pass is not followed by a
+    // mid-scene LOAD_OP_LOAD split; the resolved single-sample images still receive the resolve output.
+    const bool discard_msaa = !will_split;
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     color.clearValue.color = {{linear(clear_color.r), linear(clear_color.g), linear(clear_color.b), clear_color.a}};
-    // Stored, multisampled too: begin_translucent goes on drawing into the same targets.
-    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     if (scene_msaa_.image) {
         color.imageView = scene_msaa_.view;
+        color.storeOp = discard_msaa ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
         color.resolveImageView = scene_resolved_.view;
         color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     } else {
         color.imageView = scene_resolved_.view;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     }
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     depth.imageView = depth_.view;
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     depth.clearValue.depthStencil = {0.0f, 0}; // reverse Z
-    depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     if (depth_resolved_.image) {
+        depth.storeOp = discard_msaa ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
         depth.resolveImageView = depth_resolved_.view;
         depth.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    } else {
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     }
 
     // Under scene_motion(): the object motion (cleared to kMotionUnset) and the reactive mask (cleared to 0).
@@ -1969,6 +1999,7 @@ void VkContext::begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm:
     if (object_motion_.image) {
         for (std::uint32_t i = 1; i < 3; ++i) {
             colors[i].imageView = i == 1 ? object_motion_.view : reactive_.view;
+            colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             colors[i].resolveMode = VK_RESOLVE_MODE_NONE;
             colors[i].resolveImageView = VK_NULL_HANDLE;
         }
@@ -2010,15 +2041,15 @@ VkCommandBufferInheritanceRenderingInfo VkContext::scene_inheritance() const {
     return info;
 }
 
-void VkContext::begin_translucent(const FrameInfo& frame) {
-    copy_opaque_scene(frame, true);
+void VkContext::begin_translucent(const FrameInfo& frame, bool copy_color) {
+    copy_opaque_scene(frame, copy_color, false);
 }
 
 bool VkContext::begin_depth_projectors(const FrameInfo& frame) {
-    return copy_opaque_scene(frame, false);
+    return copy_opaque_scene(frame, false, true);
 }
 
-bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color) {
+bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color, bool more_splits) {
     if (!scene_open_ || !frame.cmd) return false;
     VkCommandBuffer cmd = frame.cmd;
     vkCmdEndRendering(cmd);
@@ -2079,7 +2110,7 @@ bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color) {
         image_barrier(cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_sync.attachment.stages,
                       depth_sync.attachment.access, depth_sync.attachment.stages, depth_sync.attachment.access);
-    begin_scene_rendering(cmd, true, glm::vec4(0.0f));
+    begin_scene_rendering(cmd, true, glm::vec4(0.0f), more_splits);
     opaque_depth_snapshot_ready_ = true;
     return true;
 }
@@ -2144,10 +2175,10 @@ void VkContext::begin_overlay(const FrameInfo& frame) {
         gpu_mark(frame, "zone fog");
     }
     zone_fog_view_.reset();
-    image_barrier(cmd, ao_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     if (ao) {
+        image_barrier(cmd, ao_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         target.imageView = ao_.view;
         target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2174,11 +2205,17 @@ void VkContext::begin_overlay(const FrameInfo& frame) {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         gpu_mark(frame, "ambient occlusion");
+        image_barrier(cmd, ao_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        ao_ready_ = true;
+    } else if (!ao_ready_) {
+        image_barrier(cmd, ao_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        ao_ready_ = true;
     }
-    image_barrier(cmd, ao_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
     image_barrier(cmd, scene_resolved_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2190,15 +2227,17 @@ void VkContext::begin_overlay(const FrameInfo& frame) {
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    // The bloom, with the AO's frames; otherwise its first level is only made readable (the post set holds it).
+    // The bloom, with the AO's frames; otherwise its first level is only made readable once (the post set holds it).
     const bool bloom = taken && scene_options_.bloom > 0.0f && bloom_down_pipeline_;
     if (bloom) {
         draw_bloom(cmd);
         gpu_mark(frame, "bloom");
-    } else {
+        bloom_ready_ = true;
+    } else if (!bloom_ready_) {
         image_barrier(cmd, bloom_[0].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        bloom_ready_ = true;
     }
     // The 3D view fills its rectangle (/viewport, set_scene_rect); the rest of the image is black under the UI.
     const VkRect2D area = scene_area_;

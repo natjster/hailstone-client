@@ -45,12 +45,13 @@ float noise(vec2 p) {
     return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
-float density(vec3 p) {
+float density(vec3 p, float dist) {
     vec2 uv = (p.xy - pc.grid.xy) * pc.grid.zw;
     vec2 f = textureLod(field, uv, 0.0).rg;
     vec2 outside = max(-uv, 0.0) + max(uv - 1.0, 0.0);
     // Pushed out by the camera's own distance past the zone: the camera is in the zone, whatever the field says.
-    float d = f.r * 255.0 * kDistanceStep + length(outside / pc.grid.zw) - pc.glow.w;
+    float out_d = (outside.x > 0.0 || outside.y > 0.0) ? length(outside / pc.grid.zw) : 0.0;
+    float d = f.r * 255.0 * kDistanceStep + out_d - pc.glow.w;
     if (d <= 0.0) return 0.0; // the zone's own ground: clear, and nothing more to work out
     float ramp = smoothstep(0.0, kRamp, d);
     float floor_z = pc.camera.w + f.g * pc.color.w;
@@ -62,8 +63,14 @@ float density(vec3 p) {
     float top = kTop + (noise(q / 900.0) - 0.5) * 2.0 * kSwell;
     if (over > top + kSoft) return 0.0;
     float patches = 0.45 + 1.1 * noise(q / 360.0 + 7.3);
-    float near = smoothstep(kClear, kClearFade, distance(p, pc.camera.xyz));
+    float near = smoothstep(kClear, kClearFade, dist);
     return kDensity * ramp * patches * near * (1.0 - smoothstep(top - kSoft, top + kSoft, over));
+}
+
+bool inside_zone_clear(vec2 xy) {
+    vec2 uv = (xy - pc.grid.xy) * pc.grid.zw;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return false;
+    return textureLod(field, uv, 0.0).r * (255.0 * kDistanceStep) <= pc.glow.w;
 }
 
 void main() {
@@ -76,17 +83,42 @@ void main() {
     float length_per_depth = length(ray);
     vec3 dir = ray / length_per_depth;
     float reach = depth <= 0.0 ? pc.forward.w : min(pc.up.w / (depth + pc.right.w) * length_per_depth, pc.forward.w);
+    // Density is identically zero within kClear of the camera: skip the entire march and framebuffer blend.
+    if (reach <= kClear) discard;
+    // Exact upper-altitude bound: above the highest possible fog ceiling along the active segment, density is 0.
+    float max_top = pc.camera.w + pc.color.w + kTop + kSwell + kSoft;
+    float z_start = pc.camera.z + dir.z * kClear;
+    float z_end = pc.camera.z + dir.z * reach;
+    if (min(z_start, z_end) > max_top) discard;
+    // Fast interior skip for solid in-zone geometry: probe the endpoint and midpoints of [kClear, reach] so
+    // rays completely inside the zone's clear region avoid 15-30 empty textureLod iterations.
+    if (depth > 0.0 && reach <= 2000.0) {
+        if (inside_zone_clear(pc.camera.xy + dir.xy * reach) &&
+            inside_zone_clear(pc.camera.xy + dir.xy * (0.5 * (kClear + reach)))) {
+            if (reach <= 900.0 ||
+                (inside_zone_clear(pc.camera.xy + dir.xy * mix(kClear, reach, 0.25)) &&
+                 inside_zone_clear(pc.camera.xy + dir.xy * mix(kClear, reach, 0.75))))
+                discard;
+        }
+    }
 
     // Steps closer together near the camera (t = reach x s^2), each moved by a little ordered dither.
     const float bayer[16] = float[](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
     float jitter = (bayer[(p.x & 3) + (p.y & 3) * 4] + 0.5) / 16.0;
+    // Skip steps whose sample point lies inside the clear sphere around the camera (reach * sm^2 <= kClear).
+    int i0 = max(int(floor(sqrt(kClear / reach) * float(kSteps) - jitter)), 0);
     float tau = 0.0;
-    for (int i = 0; i < kSteps; ++i) {
+    for (int i = i0; i < kSteps; ++i) {
         float s0 = float(i) / float(kSteps), s1 = float(i + 1) / float(kSteps);
         float sm = (float(i) + jitter) / float(kSteps);
-        tau += density(pc.camera.xyz + dir * (reach * sm * sm)) * reach * (s1 * s1 - s0 * s0);
+        float dist = reach * sm * sm;
+        if (dist <= kClear) continue;
+        vec3 sp = pc.camera.xyz + dir * dist;
+        if (dir.z > 0.0 && sp.z > max_top) break;
+        tau += density(sp, dist) * reach * (s1 * s1 - s0 * s0);
         if (tau > 7.0) break; // under 0.1 % shows through: the rest makes no difference
     }
+    if (tau <= 0.0) discard;
     float t = exp(-tau);
     float sun = pow(max(dot(dir, pc.to_sun.xyz), 0.0), 6.0);
     o_color = vec4((pc.color.rgb * kLift + pc.glow.rgb * sun) * (1.0 - t), t);

@@ -819,6 +819,11 @@ int ClientApp::run() {
         // While it records in parallel, the laps below (frame_sections) time only the queuing ("... queued"); the
         // recording itself is in "scene record (opaque)" and "scene record".
         rec.begin_frame(*f, scene && parallel_record_);
+        const bool need_water_color = scene && modern && zone_renderer_ && zone_renderer_->has_water();
+        const bool need_translucent =
+            scene && (modern || (in_game && (target_ring_shown() || iso_marker_shown() || (iso() && iso_hover_.shown))));
+        const bool will_split =
+            need_translucent || (scene && world_decal_renderer_ && automation_ && !automation_->world_decals().empty());
         // The loading screen's backdrop is black (ui::loading_overlay's too, while the zone settles behind it).
         vk_.begin_scene(*f, screen_ == Screen::Loading ? glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)
                                                        : glm::vec4(under_water ? water_color
@@ -827,7 +832,8 @@ int ClientApp::run() {
                                                                    : modern && zone_ && render::horizon_open_below(zone_->name)
                                                                        ? render::open_sky_below(render::daylight(sky_hour, true, moon_phase_, blood_moon_).to_sun)
                                                                        : lit.fog_color,
-                                                                   1.0f));
+                                                                   1.0f),
+                        will_split);
         if (scene && modern) {
             vk_.set_ao_view(camera_.ao_view(width, height, lit.far_plane));
             // The zone's fog field, made again when the land was built anew (a new zone) or went.
@@ -984,10 +990,10 @@ int ClientApp::run() {
             // The depth copy is taken before the grass: the target ring lies on the ground under it, not on the
             // blades (a ring traced over them twists into a coil). The water, drawn after the grass, still meets it
             // in the depth buffer.
-            if (modern || (in_game && (target_ring_shown() || iso_marker_shown() || (iso() && iso_hover_.shown)))) {
+            if (need_translucent) {
                 rec.flush(*f); // the opaque world, before its copies are taken
                 lap.mark("scene record (opaque)");
-                vk_.begin_translucent(*f);
+                vk_.begin_translucent(*f, need_water_color);
             }
             if (flora_renderer_ && grass_)
                 rec.add(*f, flora_renderer_.get(), [&](const render::FrameInfo& fr) {

@@ -353,6 +353,7 @@ void ClientApp::draw_nameplates(const render::FrameInfo& frame, const glm::mat4&
                                        entry.canvas_owner, spawn->second.incarnation});
         }
     }
+    plate_layer_->end();
     plate_hit_connection_ = conn_.get();
     plate_hit_serial_ = world.spawn_set_serial;
     plate_hit_zone_ = conn_->zone_id();

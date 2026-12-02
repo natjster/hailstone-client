@@ -7,6 +7,10 @@
 #include "weather.glsl"
 #include "zone_surface.glsl"
 
+#ifdef ZONE_OPAQUE_EARLY_Z
+layout(early_fragment_tests) in;
+#endif
+
 // Zone geometry pixels by the original's effect:
 //   0 classic region effects (RegionC1 / RegionOld*): texture x lit colour
 //   1 heightmap terrain tiles (Terrain_NoDetail, _1Detail .. _3Detail)
@@ -31,10 +35,16 @@ layout(set = 1, binding = 0) uniform Scene {
 } scene;
 
 // The zone's lights for the modern lighting, per pixel (render/light_grid.h, ZoneRenderer::build).
+// `linear_color.rgb` is precomputed baked_to_linear(color.rgb) * 3.0; `linear_color.w` > 0.5 marks warm flickering lamps.
+struct ZoneLightGpu {
+    vec4 position_radius;
+    vec4 color;
+    vec4 linear_color;
+};
 layout(std430, set = 1, binding = 1) readonly buffer ZoneLights {
     vec4 grid;  // origin x, y, 1 / cell size
     uvec4 dims; // cells across, cells down, light count
-    PointLightGpu lights[];
+    ZoneLightGpu lights[];
 } zone_lights;
 layout(std430, set = 1, binding = 2) readonly buffer LightCells { uvec2 cells[]; } light_cells; // first, count
 layout(std430, set = 1, binding = 3) readonly buffer LightIndices { uint indices[]; } light_indices;
@@ -102,8 +112,7 @@ vec3 lit(vec3 albedo) { return g_modern ? to_linear(albedo) * g_light : albedo *
 vec3 emit(vec3 c) { return g_modern ? to_linear(c) * 2.5 : c; }
 
 // A torch's flicker: warm lights waver by up to 12 %, each on its own (by its number); others hold steady.
-float flicker(uint index, vec3 color) {
-    if (color.r < color.b * 1.3 || color.r < 0.2) return 1.0;
+float flicker_warm(uint index) {
     float t = scene.time.x * 7.0 + float(index) * 17.31;
     float f = sin(t) * 0.5 + sin(t * 2.37 + 1.3) * 0.3 + sin(t * 5.11 + 2.1) * 0.2;
     return 1.0 - 0.06 * (f + 1.0);
@@ -130,22 +139,27 @@ void zone_point_lights(vec3 p, vec3 n, float wrap, out vec3 display, out vec3 po
     uvec2 cell = light_cells.cells[uint(c.y) * dims.x + uint(c.x)];
     for (uint i = 0u; i < cell.y; ++i) {
         uint index = light_indices.indices[cell.x + i];
-        PointLightGpu l = zone_lights.lights[index];
+        ZoneLightGpu l = zone_lights.lights[index];
         float r = l.position_radius.w;
         vec3 d = l.position_radius.xyz - p;
         float d2 = dot(d, d);
-        float falloff = 1.0 - min(d2 / (r * r), 1.0);
-        if (falloff <= 0.0) continue;
-        float facing = clamp((dot(n, d * inversesqrt(max(d2, 1e-6))) + wrap) / (1.0 + wrap), 0.0, 1.0);
+        float r2 = r * r;
+        if (d2 >= r2) continue;
+        float nd = dot(n, d);
+        if (wrap <= 0.0 && nd <= 0.0) continue;
+        float facing = clamp((nd * inversesqrt(max(d2, 1e-6)) + wrap) / (1.0 + wrap), 0.0, 1.0);
         if (facing <= 0.0) continue; // every term below is x facing: its shadow need not be looked up
+        float falloff = 1.0 - d2 / r2;
         int entry = point_shadow_keyed(scene.point_shadow_slot, scene.point_shadow_params, l.color.w);
         float shadow = point_shadow_at(point_map, scene.point_shadow_light, scene.point_shadow_slot,
                                        scene.point_shadow_params, entry, l.position_radius, v_rest, n);
-        float f = flicker(index, l.color.rgb) * shadow;
-        counted += l.color.rgb * facing * falloff;
-        blocked += l.color.rgb * facing * falloff * (1.0 - shadow);
-        display += min(l.color.rgb * 0.25 * facing * falloff * f, vec3(0.5));
-        pools += baked_to_linear(l.color.rgb) * 3.0 * facing * light_pool(d2, r) * f;
+        float fl = l.linear_color.w > 0.5 ? flicker_warm(index) : 1.0;
+        float f = fl * shadow;
+        vec3 cff = l.color.rgb * (facing * falloff);
+        counted += cff;
+        blocked += cff * (1.0 - shadow);
+        display += min(cff * (0.25 * f), vec3(0.5));
+        pools += l.linear_color.rgb * (facing * light_pool(d2, r) * f);
     }
 }
 
@@ -154,13 +168,17 @@ void zone_point_lights(vec3 p, vec3 n, float wrap, out vec3 display, out vec3 po
 // sums them (per pixel from the light grid; per vertex, v_point, without one), the sun or moon, and the dynamic
 // point lights (the light the player carries, the spells') per pixel, shadowed. Characters and objects take the zone's lights per pixel.
 // `n` is the surface's, for the shadows; `sn` the one it is shaded with (a texture pack's normal map, else n).
-vec3 modern_light(vec3 n, vec3 sn, bool foliage) {
+vec3 modern_light(vec3 n, vec3 sn, bool foliage, uint flags) {
     float a = v_color.a;
     float ndl = dot(sn, scene.to_light.xyz);
     // Alpha-tested leaves and grass let light through: wrapped, never fully dark on the far side.
     ndl = foliage ? clamp(ndl * 0.6 + 0.4, 0.0, 1.0) : max(ndl, 0.0);
-    g_shadow = shadow_visibility(shadow_map, scene.shadow_view_proj, scene.shadow_splits, scene.shadow_texel,
-                                 scene.shadow_params, scene.shadow_origin, scene.shadow_forward, v_world, n);
+    bool need_shadow = (flags & (kWaterSurface | kLavaSurface)) != 0u || scene.weather.w > 0.0 ||
+                       (a > 0.0 && (ndl > 0.0 || dot(n, scene.to_light.xyz) > 0.0));
+    g_shadow = need_shadow
+                   ? shadow_visibility(shadow_map, scene.shadow_view_proj, scene.shadow_splits, scene.shadow_texel,
+                                       scene.shadow_params, scene.shadow_origin, scene.shadow_forward, v_world, n)
+                   : 1.0;
     ndl *= g_shadow;
     // The baked colour, the special ambient and the zone's lights add as the classic shader adds them, in display
     // values: converted after the sum, dim interiors keep the brightness their builders gave them. The zone's lights
@@ -571,6 +589,7 @@ vec3 surface_shine(vec3 n, uint flags, float gloss) {
 }
 
 void main() {
+#ifndef ZONE_OPAQUE_EARLY_Z
     // The isometric camera's cut (game/iso_occlusion.h). The depth pre-pass (zone_depth.frag) must discard every pixel
     // this shader discards, here and at the alpha test below: the colour pass over it tests depth equal and writes
     // none (tests/depth_prepass_test.cpp checks the two call the same discard helpers).
@@ -581,6 +600,7 @@ void main() {
     // is combined with the alpha test below, as in zone_depth.frag.
     int lod_samples = lod_fade_samples((pc.tex2.z & kFlagLodFade) != 0u, v_lod_distance, pc.extra3, gl_FragCoord.xy);
     if (lod_samples == 0) discard;
+#endif
     uint mode = pc.tex2.y;
     uint flags = pc.tex2.z;
     bool unlit = (flags & kUnlit) != 0u;
@@ -598,7 +618,7 @@ void main() {
     bool mapped = g_modern && !unlit && mode == 0u && (flags & (kWaterSurface | kLavaSurface)) == 0u;
     vec3 sn = mapped && normal_slot != 0u ? PACK_NORMAL(n, v_world, v_uv, tex(normal_slot, v_uv).rg * 2.0 - 1.0) : n;
     if (unlit) g_light = vec3(1.0);
-    else if (g_modern) g_light = modern_light(n, sn, pc.params.x > 0.0);
+    else if (g_modern) g_light = modern_light(n, sn, pc.params.x > 0.0, flags);
     else if (scene.ambient.w > 0.5) {
         // The smooth classic lighting: the region light per pixel, so the sun shades a large triangle evenly and its
         // saturation follows the pixel, not the corners. A mesh without normals (none to light) takes none here too.
@@ -797,9 +817,13 @@ void main() {
     if (g_modern && (flags & kAdditiveGlow) != 0u) color *= zone_emission_gain(true);
     // Alpha test, GREATEREQUAL against the reference (0 = off), or coverage when multisampled.
     float out_alpha;
+#ifdef ZONE_OPAQUE_EARLY_Z
+    out_alpha = kAlphaToCoverage ? 1.0 : alpha * pc.params.y;
+#else
     if (!alpha_test(alpha, pc.params.x, pc.params.y, out_alpha)) discard;
     // Write every surviving path's coverage explicitly, including the alpha-tested edges under MSAA.
     gl_SampleMask[0] = lod_samples & alpha_coverage_samples(out_alpha, gl_FragCoord.xy);
+#endif
     // The modern water over the copies is the whole result (it blends the floor itself).
     if (g_modern && (flags & kWaterCopies) != 0u) out_alpha = 1.0;
     if (g_modern) {

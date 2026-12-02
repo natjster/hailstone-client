@@ -212,6 +212,8 @@ ActorRenderer::~ActorRenderer() {
     vk_.wait_idle();
     for (VkPipeline p : pipelines_)
         if (p) vkDestroyPipeline(d, p, nullptr);
+    if (opaque_early_z_pipeline_) vkDestroyPipeline(d, opaque_early_z_pipeline_, nullptr);
+    if (solid_shadow_pipeline_) vkDestroyPipeline(d, solid_shadow_pipeline_, nullptr);
     if (shadow_pipeline_) vkDestroyPipeline(d, shadow_pipeline_, nullptr);
     if (silhouette_pipeline_) vkDestroyPipeline(d, silhouette_pipeline_, nullptr);
     if (point_shadow_pipeline_) vkDestroyPipeline(d, point_shadow_pipeline_, nullptr);
@@ -1340,7 +1342,9 @@ void ActorRenderer::draw_shadow(const FrameInfo& frame, std::uint32_t cascade) {
     VkCommandBuffer cmd = frame.cmd;
     VkDescriptorSet sets[2] = {frame_set(frame), vk_.shadow_set()};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline_);
+    VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    const GpuModel* bound_gpu = nullptr;
+    const VkPipeline solid_pipeline = solid_shadow_pipeline_ ? solid_shadow_pipeline_ : shadow_pipeline_;
     PushConstants pc{};
     pc.view_proj = lighting_.shadow_view_proj[cascade];
     pc.fog = glm::vec4(kNoFogStart, kNoFogEnd, 0.0f, 1.0f);
@@ -1350,14 +1354,18 @@ void ActorRenderer::draw_shadow(const FrameInfo& frame, std::uint32_t cascade) {
     for (const auto& p : prepared_) {
         if (!p.gpu || (shadow_reach_ > 0.0f && glm::length(p.center - shadow_from_) - p.radius > shadow_reach_)) continue;
         if (!box_in_frustum(frustum, sphere_box(p.center, p.radius))) continue;
-        bool bound = false;
         for (const auto& part : p.gpu->parts) {
             if (part.pass != Pass::Opaque) continue;
-            if (!bound) {
+            const VkPipeline want = part.alpha_ref <= 0.0f ? solid_pipeline : shadow_pipeline_;
+            if (want != bound_pipeline) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
+                bound_pipeline = want;
+            }
+            if (p.gpu != bound_gpu) {
                 VkDeviceSize offset = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &p.gpu->vertices.buffer, &offset);
                 vkCmdBindIndexBuffer(cmd, p.gpu->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-                bound = true;
+                bound_gpu = p.gpu;
             }
             pc.texture = animated_texture_slot(part.frames, part.texture, texture_time_ms_, part.frame_delay_ms);
             pc.bone_offset = p.bone_offset;
@@ -1425,19 +1433,30 @@ void ActorRenderer::record(const FrameInfo& frame, const glm::mat4& view_proj, c
     pc.fog_color = glm::vec4(view.fog_color, view.fog_density); // a: the exp2 fog's density
     pc.camera_pos = glm::vec4(camera_pos, 0.0f);
     bool bound_set = false;
-    int bound_pipeline = -1;
     // Only what can show in this view (posed for a shadow is not seen), tested once for the passes.
     const Frustum frustum = frustum_from(view_proj);
     seen_.assign(prepared_.size(), 0);
-    for (std::size_t i = 0; i < prepared_.size(); ++i)
-        seen_[i] = prepared_[i].gpu && box_in_frustum(frustum, sphere_box(prepared_[i].center, prepared_[i].radius));
+    opaque_order_.clear();
+    for (std::size_t i = 0; i < prepared_.size(); ++i) {
+        const bool vis = prepared_[i].gpu && box_in_frustum(frustum, sphere_box(prepared_[i].center, prepared_[i].radius));
+        seen_[i] = vis;
+        if (vis) opaque_order_.push_back(i);
+    }
+    if (first_pass == static_cast<int>(Pass::Opaque) && opaque_order_.size() > 1) {
+        std::sort(opaque_order_.begin(), opaque_order_.end(),
+                  [this](std::size_t a, std::size_t b) { return prepared_[a].gpu < prepared_[b].gpu; });
+    }
     // The dynamic states set only when they change (unknown on entry: another renderer set them last).
     int cull = -1, front = -1;
+    VkPipeline active_pipeline = VK_NULL_HANDLE;
+    const GpuModel* bound_gpu = nullptr;
     for (int pass = first_pass; pass < end_pass; ++pass) {
-        for (std::size_t i = 0; i < prepared_.size(); ++i) {
-            if (!seen_[i]) continue;
+        const bool use_sorted = pass == static_cast<int>(Pass::Opaque);
+        const std::size_t count = use_sorted ? opaque_order_.size() : prepared_.size();
+        for (std::size_t idx = 0; idx < count; ++idx) {
+            const std::size_t i = use_sorted ? opaque_order_[idx] : idx;
+            if (!use_sorted && !seen_[i]) continue;
             const Prepared& p = prepared_[i];
-            bool any = false;
             for (std::size_t part_index = 0; part_index < p.gpu->parts.size(); ++part_index) {
                 const auto& part = p.gpu->parts[part_index];
                 const Pass draw_pass = p.alpha < 1.0f && part.pass == Pass::Opaque ? Pass::Blended : part.pass;
@@ -1447,15 +1466,20 @@ void ActorRenderer::record(const FrameInfo& frame, const glm::mat4& view_proj, c
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
                     bound_set = true;
                 }
-                if (bound_pipeline != pass) {
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_[pass]);
-                    bound_pipeline = pass;
+                VkPipeline want_pipeline = pipelines_[pass];
+                if (pass == static_cast<int>(Pass::Opaque) && opaque_early_z_pipeline_ && part.alpha_ref <= 0.0f &&
+                    p.alpha >= 1.0f) {
+                    want_pipeline = opaque_early_z_pipeline_;
                 }
-                if (!any) {
+                if (active_pipeline != want_pipeline) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipeline);
+                    active_pipeline = want_pipeline;
+                }
+                if (bound_gpu != p.gpu) {
                     VkDeviceSize offset = 0;
                     vkCmdBindVertexBuffers(cmd, 0, 1, &p.gpu->vertices.buffer, &offset);
                     vkCmdBindIndexBuffer(cmd, p.gpu->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-                    any = true;
+                    bound_gpu = p.gpu;
                 }
                 const VkCullModeFlags want_cull = part.two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
                 if (cull != static_cast<int>(want_cull)) {
@@ -2096,6 +2120,26 @@ void ActorRenderer::create_pipelines(const std::filesystem::path& shader_dir) {
         info.layout = layout_;
         vk_check(vkCreateGraphicsPipelines(d, vk_.pipeline_cache(), 1, &info, nullptr, &pipelines_[pass]),
                  "vkCreateGraphicsPipelines (actors)");
+        if (pass == 0 && scene_) {
+            const std::filesystem::path early_z_shader = shader_dir / "actor_opaque.frag.spv";
+            std::error_code ez_ec;
+            if (std::filesystem::exists(early_z_shader, ez_ec)) {
+                VkShaderModule ez_fs = load_shader(d, early_z_shader);
+                VkPipelineShaderStageCreateInfo ez_stages[2] = {stages[0], stages[1]};
+                ez_stages[1].module = ez_fs;
+                VkBool32 ez_spec_values[4] = {VK_FALSE, VK_FALSE, VK_FALSE, static_cast<VkBool32>(vk_.scene_samples())};
+                VkSpecializationInfo ez_spec{4, spec_entries, sizeof(ez_spec_values), ez_spec_values};
+                ez_stages[1].pSpecializationInfo = &ez_spec;
+                VkPipelineMultisampleStateCreateInfo ez_ms = ms;
+                ez_ms.alphaToCoverageEnable = VK_FALSE;
+                VkGraphicsPipelineCreateInfo ez_info = info;
+                ez_info.pStages = ez_stages;
+                ez_info.pMultisampleState = &ez_ms;
+                vk_check(vkCreateGraphicsPipelines(d, vk_.pipeline_cache(), 1, &ez_info, nullptr, &opaque_early_z_pipeline_),
+                         "vkCreateGraphicsPipelines (actors early-z)");
+                vkDestroyShaderModule(d, ez_fs, nullptr);
+            }
+        }
     }
 
     // The isometric camera's silhouette (draw_silhouette): the same skinning, a flat colour where the actor is behind
@@ -2185,6 +2229,10 @@ void ActorRenderer::create_pipelines(const std::filesystem::path& shader_dir) {
     sinfo.layout = layout_;
     vk_check(vkCreateGraphicsPipelines(d, vk_.pipeline_cache(), 1, &sinfo, nullptr, &shadow_pipeline_),
              "vkCreateGraphicsPipelines (actor shadows)");
+    sinfo.stageCount = 1; // Vertex-only depth pass for solid character parts (no discard / fragment shader)
+    vk_check(vkCreateGraphicsPipelines(d, vk_.pipeline_cache(), 1, &sinfo, nullptr, &solid_shadow_pipeline_),
+             "vkCreateGraphicsPipelines (actor solid shadows)");
+    sinfo.stageCount = 2;
     vkDestroyShaderModule(d, svs, nullptr);
     vkDestroyShaderModule(d, sfs, nullptr);
 

@@ -921,6 +921,10 @@ hailstone_add_shaders(hailstone_shaders
 add_dependencies(hailstone_engine hailstone_shaders)
 hailstone_add_shader_variant(hailstone_actor_preview_shader actor_preview.frag shaders/actor.frag -DHAILSTONE_PREVIEW=1)
 add_dependencies(hailstone_engine hailstone_actor_preview_shader)
+# Early-Z variants for solid opaque zone and character draws (no discard or SampleMask write).
+hailstone_add_shader_variant(hailstone_zone_opaque_shader zone_opaque.frag shaders/zone.frag -DZONE_OPAQUE_EARLY_Z=1)
+hailstone_add_shader_variant(hailstone_actor_opaque_shader actor_opaque.frag shaders/actor.frag -DACTOR_OPAQUE_EARLY_Z=1)
+add_dependencies(hailstone_engine hailstone_zone_opaque_shader hailstone_actor_opaque_shader)
 hailstone_add_fsr3_shaders(hailstone_fsr3_shaders)
 add_dependencies(hailstone_engine hailstone_fsr3_shaders)
 

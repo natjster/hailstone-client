@@ -368,6 +368,12 @@ private:
     std::array<VkDescriptorSet, VkContext::kFramesInFlight> scene_sets_{};
     std::vector<Draw> draws_;
     std::vector<const Draw*> draw_order_; // draw()'s order of draws, reused from call to call
+    struct OpaqueSortKey {
+        std::uint8_t bucket = 0;
+        float dist2 = 0.0f;
+        const Draw* draw = nullptr;
+    };
+    std::vector<OpaqueSortKey> opaque_sort_;
     bool opaque_blends_background_ = false; // opaque_blends_background, worked out once draws_ is set
     // Each draw's triangles in pieces of the zone with their bounding box (build), in draw order and, within a draw,
     // in index order: the culling's unit. The opaque draws' are by 128-unit cell; the blended and additive draws keep
@@ -450,6 +456,11 @@ private:
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipelines_[3]{};
+    // Solid opaque variant (zone_opaque.frag.spv) with layout(early_fragment_tests), no discard or SampleMask write,
+    // enabling hardware Early-Z/LRZ rejection on non-cutout, non-LOD-fading zone geometry.
+    VkPipeline opaque_early_z_pipeline_ = VK_NULL_HANDLE;
+    // Depth-only (vertex-only, stageCount = 1) shadow pipeline for solid non-cutout shadow casters.
+    VkPipeline solid_shadow_pipeline_ = VK_NULL_HANDLE;
     // SceneOptions::depth_prepass: the depth-only pipeline, and the opaque colour pipeline that tests equal and writes
     // no depth (the pre-pass wrote it). Built with the zone whether the pre-pass is on or not, so
     // set_depth_prepass switches it from one frame to the next.
