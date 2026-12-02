@@ -528,7 +528,7 @@ private:
     void destroy_point_shadow_map();
     void write_water_descriptors();
     void begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm::vec4& clear_color, bool will_split);
-    bool copy_opaque_scene(const FrameInfo& frame, bool copy_color);
+    bool copy_opaque_scene(const FrameInfo& frame, bool copy_color, bool more_splits = false);
     bool scene_secondary_ = false; // set_scene_secondary
     bool water_color_ready_ = false;
     bool water_depth_ready_ = false;

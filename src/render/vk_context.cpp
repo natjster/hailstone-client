@@ -2150,14 +2150,9 @@ void VkContext::begin_scene_rendering(VkCommandBuffer cmd, bool load, const glm:
     auto linear = [](float c) {
         return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
     };
-#ifdef __ANDROID__
-    // On Adreno TBDR, discard multisampled tile attachments whenever this rendering pass is not followed by a
+    // Discard multisampled tile attachments whenever this rendering pass is not followed by a
     // mid-scene LOAD_OP_LOAD split; the resolved single-sample images still receive the resolve output.
-    const bool discard_msaa = !will_split || load;
-#else
-    (void)will_split;
-    const bool discard_msaa = false;
-#endif
+    const bool discard_msaa = !will_split;
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -2235,14 +2230,14 @@ VkCommandBufferInheritanceRenderingInfo VkContext::scene_inheritance() const {
 }
 
 void VkContext::begin_translucent(const FrameInfo& frame, bool copy_color) {
-    copy_opaque_scene(frame, copy_color);
+    copy_opaque_scene(frame, copy_color, false);
 }
 
 bool VkContext::begin_depth_projectors(const FrameInfo& frame) {
-    return copy_opaque_scene(frame, false);
+    return copy_opaque_scene(frame, false, true);
 }
 
-bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color) {
+bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color, bool more_splits) {
     if (!scene_open_ || !frame.cmd) return false;
     VkCommandBuffer cmd = frame.cmd;
     vkCmdEndRendering(cmd);
@@ -2303,7 +2298,7 @@ bool VkContext::copy_opaque_scene(const FrameInfo& frame, bool copy_color) {
         image_barrier(cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_sync.attachment.stages,
                       depth_sync.attachment.access, depth_sync.attachment.stages, depth_sync.attachment.access);
-    begin_scene_rendering(cmd, true, glm::vec4(0.0f), false);
+    begin_scene_rendering(cmd, true, glm::vec4(0.0f), more_splits);
     opaque_depth_snapshot_ready_ = true;
     return true;
 }
