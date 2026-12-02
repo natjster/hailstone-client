@@ -11,6 +11,9 @@
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_keyboard.h>
+#endif
 #include <imgui.h>
 #include <imgui_internal.h> // FindWindowByName and the focused window, for the gamepad's focus requests
 #include <imgui_impl_sdl3.h>
@@ -62,6 +65,10 @@ float g_text_floor_px = 0.0f;
 // Metric-compatible Arial-class fonts first (plan section 2), then common sans fonts.
 // These are plain file paths; a missing file is simply skipped.
 constexpr std::array kFontCandidates = {
+#ifdef __ANDROID__
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/DroidSans.ttf",
+#endif
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
@@ -76,6 +83,10 @@ constexpr std::array kFontCandidates = {
 
 // Their bold faces, in the same order.
 constexpr std::array kBoldFontCandidates = {
+#ifdef __ANDROID__
+    "/system/fonts/Roboto-Bold.ttf",
+    "/system/fonts/DroidSans-Bold.ttf",
+#endif
     "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
@@ -344,6 +355,12 @@ void ImGuiLayer::build_fonts() {
     try {
         std::error_code ec;
         font = !face_.empty() && std::filesystem::is_regular_file(face_, ec) ? face_ : find_font(font_path_);
+#ifdef __ANDROID__
+        if (font.empty() && !bundled_fonts_dir_.empty()) {
+            const std::filesystem::path bundled_roboto = bundled_fonts_dir_ / "Roboto-Regular.ttf";
+            if (std::filesystem::is_regular_file(bundled_roboto, ec)) font = bundled_roboto;
+        }
+#endif
         bold = font == face_ ? face_bold_ : find_bold_font(font);
         if (bold.empty() || !std::filesystem::is_regular_file(bold, ec)) bold = font;
     } catch (const std::exception& e) {
@@ -646,6 +663,19 @@ void ImGuiLayer::render(const render::FrameInfo& frame) {
     if (!frame_open_) return;
     const bool draw = visibility_.finish_frame(true);
     frame_open_ = false;
+#ifdef __ANDROID__
+    if (SDL_Window* sdl_win = window_.sdl_window()) {
+        const bool want = visible() && ImGui::GetIO().WantTextInput;
+        if (want != android_text_input_) {
+            android_text_input_ = want;
+            if (want) {
+                if (!SDL_TextInputActive(sdl_win)) SDL_StartTextInput(sdl_win);
+            } else {
+                if (SDL_TextInputActive(sdl_win)) SDL_StopTextInput(sdl_win);
+            }
+        }
+    }
+#endif
     if (!draw) return;
     ImDrawData* data = ImGui::GetDrawData();
     if (data->DisplaySize.x <= 0.0f || data->DisplaySize.y <= 0.0f) return;
@@ -657,6 +687,13 @@ void ImGuiLayer::end_frame_without_render() {
     if (!frame_open_) return;
     (void)visibility_.finish_frame(false);
     frame_open_ = false;
+#ifdef __ANDROID__
+    if (android_text_input_) {
+        android_text_input_ = false;
+        if (SDL_Window* sdl_win = window_.sdl_window(); sdl_win && SDL_TextInputActive(sdl_win))
+            SDL_StopTextInput(sdl_win);
+    }
+#endif
 }
 
 void ImGuiLayer::set_visible(bool visible) {

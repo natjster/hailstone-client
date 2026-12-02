@@ -10,7 +10,7 @@
 #include <wincred.h>
 #elif defined(__APPLE__)
 #include <Security/Security.h>
-#else
+#elif !defined(__ANDROID__)
 #include <dlfcn.h>
 #endif
 
@@ -131,6 +131,19 @@ public:
         error_ = status_text("removing from the keychain", status);
         return false;
     }
+};
+
+#elif defined(__ANDROID__)
+
+class SystemCredentials : public CredentialStore {
+public:
+    bool available() const override { return false; }
+    std::optional<std::string> load(std::string_view, std::string_view) override { return std::nullopt; }
+    bool save(std::string_view, std::string_view, std::string_view) override {
+        error_ = "saved passwords are not enabled in this Android v1 build";
+        return false;
+    }
+    bool erase(std::string_view, std::string_view) override { return true; }
 };
 
 #else

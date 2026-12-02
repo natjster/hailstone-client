@@ -147,10 +147,16 @@ public:
         current_generated_ = generated ? 1u : 0u;
     }
     void draw(const PerfInputs& in);
+    // Ingests GPU pass timings when active and emits periodic CPU+GPU telemetry when enabled
+    // (display.perf_log=1 in hailstone.ini, or Android system property debug.hailstone.perf=1).
+    void update_telemetry(const PerfInputs& in);
 
     void toggle() { open_ = !open_; }
     void set_open(bool open) { open_ = open; }
     bool open() const { return open_; }
+    void set_periodic_log(bool on) { periodic_log_ = on; }
+    bool periodic_log() const { return periodic_log_; }
+    bool want_gpu_timing() const { return open_ || periodic_log_ || android_prop_perf_; }
     // Each hitch (is_hitch) is logged with its phases (ui.perf_log_hitches).
     void set_log_hitches(bool on) { log_hitches_ = on; }
     bool log_hitches() const { return log_hitches_; }
@@ -165,10 +171,16 @@ private:
         float sent_per_s = 0.0f, received_per_s = 0.0f, bytes_sent_per_s = 0.0f, bytes_received_per_s = 0.0f;
     };
     void session_section(const char* name, const std::optional<net::SessionStats>& stats, NetRate& rate);
+    void ingest_gpu_sections(const render::VkContext* gpu);
 
     bool open_ = false;
     bool paused_ = false;
     bool log_hitches_ = false;
+    bool periodic_log_ = false;
+    bool android_prop_perf_ = false;
+    Clock::time_point last_prop_check_{};
+    Clock::time_point last_telemetry_log_{};
+    std::uint64_t last_telemetry_frame_ = 0;
     HitchBaseline baseline_;
     Clock::time_point frame_start_{}, last_mark_{};
     std::uint64_t frames_ = 0;

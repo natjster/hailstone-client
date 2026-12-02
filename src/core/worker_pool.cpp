@@ -4,6 +4,10 @@
 
 #include "platform/crash_log.h"
 
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
+
 namespace hailstone::core {
 
 namespace {
@@ -36,8 +40,21 @@ struct WorkerPool::Task::State {
 
 WorkerPool::WorkerPool(unsigned workers) {
     threads_.reserve(workers);
+#ifdef __ANDROID__
+    worker_tids_.reserve(workers);
+#endif
     for (unsigned i = 0; i < workers; ++i) threads_.emplace_back([this] { loop(); });
+#ifdef __ANDROID__
+    if (workers > 0) {
+        std::unique_lock lock(mutex_);
+        tids_ready_.wait(lock, [this, workers] { return worker_tids_.size() == workers; });
+    }
+#endif
 }
+
+#ifdef __ANDROID__
+std::vector<std::int32_t> WorkerPool::thread_ids() const { return worker_tids_; }
+#endif
 
 WorkerPool::~WorkerPool() {
     {
@@ -146,6 +163,10 @@ void WorkerPool::loop() {
     platform::CrashStack crash_stack;
     tl_on_worker = true;
     std::unique_lock lock(mutex_);
+#ifdef __ANDROID__
+    worker_tids_.push_back(static_cast<std::int32_t>(gettid()));
+    tids_ready_.notify_all();
+#endif
     for (;;) {
         wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
         if (stopping_) return;

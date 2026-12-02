@@ -35,6 +35,10 @@ bool open_folder(const std::filesystem::path& folder) {
         log::warn("could not create {}: {}", folder.string(), ec.message());
         return false;
     }
+#ifdef __ANDROID__
+    log::info("android: folder path is {}", folder.string());
+    return false;
+#else
     std::filesystem::path absolute = std::filesystem::absolute(folder, ec);
     if (ec) absolute = folder;
     if (!SDL_OpenURL(file_url(absolute).c_str())) {
@@ -42,6 +46,7 @@ bool open_folder(const std::filesystem::path& folder) {
         return false;
     }
     return true;
+#endif
 }
 
 bool open_url(const std::string& url) {

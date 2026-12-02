@@ -11,6 +11,12 @@
 
 namespace hailstone::ui {
 
+#ifdef __ANDROID__
+inline constexpr const char* kDefaultUiPack = "gamepad";
+#else
+inline constexpr const char* kDefaultUiPack = "modern";
+#endif
+
 struct UiPack {
     std::string id;          // stable registry ID (ui.name)
     std::string name;        // shown in the Options window

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -35,6 +36,10 @@ public:
     WorkerPool& operator=(const WorkerPool&) = delete;
 
     unsigned workers() const { return static_cast<unsigned>(threads_.size()); }
+#ifdef __ANDROID__
+    // Kernel thread IDs (gettid) of the worker threads, for Android ADPF APerformanceHintSession.
+    std::vector<std::int32_t> thread_ids() const;
+#endif
 
     // Calls fn(begin, end) over [0, count) in chunks of at least `grain`, on the workers and the calling thread, and
     // returns when every chunk is done. The first exception a chunk throws is rethrown here, after the others end.
@@ -84,6 +89,10 @@ private:
     std::condition_variable wake_;
     std::deque<Job> queue_;
     bool stopping_ = false;
+#ifdef __ANDROID__
+    std::condition_variable tids_ready_;
+    std::vector<std::int32_t> worker_tids_;
+#endif
     std::vector<std::thread> threads_; // last: start after the members above are made
 };
 

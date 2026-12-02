@@ -48,6 +48,10 @@
 #include "render/cover_map.h"
 #include "render/fire_renderer.h"
 #include "render/spell_fx_renderer.h"
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include "render/point_shadow_pass.h"
 #include "render/flora_renderer.h"
 #include "render/scene_lighting.h"
@@ -79,6 +83,10 @@
 #include "ui/imgui_layer.h"
 #include "ui/item_windows.h"
 #include "ui/ui_textures.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>
+#include "platform/android_assets.h"
+#endif
 
 namespace {
 
@@ -385,6 +393,9 @@ void usage() {
 
 Options parse_args(int argc, char** argv) {
     Options o;
+#if defined(__ANDROID__) && !defined(NDEBUG)
+    o.validation = true;
+#endif
     if (const char* env = std::getenv("EQ_GAME_DIR")) o.game_dir = env;
     std::vector<std::string_view> arguments;
     for (int i = 1; i < argc; ++i) arguments.emplace_back(argv[i]);
@@ -845,6 +856,12 @@ int main(int argc, char** argv) {
     try {
         Options opts = parse_args(argc, argv);
         error_dialog = opts.frames == 0 && opts.bench_frames == 0 && opts.screenshot.empty();
+#ifdef __ANDROID__
+        if (std::string asset_err; !platform::extract_android_assets(&asset_err)) {
+            log::error("android assets: {}", asset_err);
+            return 1;
+        }
+#endif
         // The data folder (platform/paths.h) is the Hailstone folder itself. One that cannot hold the settings (a
         // read-only folder, an EverQuest folder) stops the start with a message: nothing is ever written elsewhere.
         if (std::string problem = platform::data_dir_problem(); !problem.empty()) {
@@ -918,8 +935,12 @@ int main(int argc, char** argv) {
             // (update_at_start_allowed); the next start without a ticket finishes what update_at_start would do.
             // A box set's other windows leave updates and add-ons to the first window, which waits for them to quit
             // before it installs (app/updater.h kBoxChildArg).
+#ifdef __ANDROID__
+            c.updates = false;
+#else
             c.updates =
                 app::run_has_updates(opts.frames + opts.bench_frames, !opts.screenshot.empty(), opts.box_child);
+#endif
             c.box_child = opts.box_child;
             c.no_enter = opts.no_enter;
             // While it runs, a player's run (a box set's window too) holds a claim on the folder: no other Hailstone
@@ -1015,6 +1036,12 @@ int main(int argc, char** argv) {
                       zone->name, zone->terrain.size(), zone->objects.size(), zone->placements.size(),
                       zone->lights.size(), ms.count(), zone->bounds_min.x, zone->bounds_min.y, zone->bounds_min.z,
                       zone->bounds_max.x, zone->bounds_max.y, zone->bounds_max.z);
+#ifdef __ANDROID__
+            __android_log_print(ANDROID_LOG_INFO, "HailstonePerf",
+                                "zone_load: zone=%s load_ms=%lld meshes=%zu objects=%zu placements=%zu lights=%zu",
+                                zone->name.c_str(), static_cast<long long>(ms.count()), zone->terrain.size(),
+                                zone->objects.size(), zone->placements.size(), zone->lights.size());
+#endif
         }
 
         platform::WindowDesc window_desc;
@@ -1286,28 +1313,56 @@ int main(int argc, char** argv) {
         // --gpu-timing: each pass's GPU time summed over the timed frames read back, in the order first seen.
         std::vector<std::pair<const char*, double>> gpu_totals;
         std::uint64_t gpu_serial = vk.gpu_sections_serial(), gpu_frames = 0;
+        double cpu_work_ms_sum = 0.0;
+        std::uint64_t cpu_work_frames = 0;
         app::FrameBench bench(opts.bench_frames, opts.bench_settle < 0.0 ? 2.0 : opts.bench_settle);
+        auto emit_gpu_summary = [&] {
+            if (gpu_frames > 0) {
+                double total = 0.0;
+                std::string summary;
+                for (const auto& [name, sum] : gpu_totals) {
+                    const double avg = sum / static_cast<double>(gpu_frames);
+                    log::info("gpu pass: {:.3f} ms {}", avg, name);
+                    if (!summary.empty()) summary += ", ";
+                    summary += std::format("{}={:.3f}", name, avg);
+                    total += sum;
+                }
+                const double total_avg = total / static_cast<double>(gpu_frames);
+                log::info("gpu pass: {:.3f} ms in all, mean over {} frames", total_avg, gpu_frames);
+#ifdef __ANDROID__
+                __android_log_print(ANDROID_LOG_INFO, "HailstonePerf",
+                                    "gpu_summary: zone=%s gpu_total=%.3fms frames=%llu [%s]", opts.zone.c_str(),
+                                    total_avg, static_cast<unsigned long long>(gpu_frames), summary.c_str());
+#endif
+            } else if (opts.gpu_timing) {
+                log::info("gpu pass: no frames timed (the GPU cannot time, or too few frames)");
+            }
+        };
         for (int frame = 0; window.poll_events(); ++frame) {
+            const auto viewer_cpu_start = std::chrono::steady_clock::now();
             if (opts.frames && frame == timed_from) timed_start = std::chrono::steady_clock::now();
             if (opts.frames && frame >= opts.frames) {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - timed_start).count();
-                if (frame > timed_from)
+                if (frame > timed_from) {
+                    const double mean_ms = ms / (frame - timed_from);
+                    const double fps = 1000.0 * (frame - timed_from) / ms;
                     log::info("frame time: {:.3f} ms mean over frames {}..{} ({:.0f} fps); the last drew {} zone "
                               "triangles in {} calls, {} into shadows in {} calls",
-                              ms / (frame - timed_from), timed_from, frame - 1, 1000.0 * (frame - timed_from) / ms,
+                              mean_ms, timed_from, frame - 1, fps,
                               drawn.triangles, drawn.calls, drawn.shadow_triangles, drawn.shadow_calls);
-                if (const std::string fsr3 = vk.fsr3_timing(); !fsr3.empty()) log::info("FSR 3.1 GPU time: {}", fsr3);
-                if (gpu_frames > 0) {
-                    double total = 0.0;
-                    for (const auto& [name, sum] : gpu_totals) {
-                        log::info("gpu pass: {:.3f} ms {}", sum / static_cast<double>(gpu_frames), name);
-                        total += sum;
-                    }
-                    log::info("gpu pass: {:.3f} ms in all, mean over {} frames", total / static_cast<double>(gpu_frames),
-                              gpu_frames);
-                } else if (opts.gpu_timing) {
-                    log::info("gpu pass: no frames timed (the GPU cannot time, or too few frames)");
+#ifdef __ANDROID__
+                    const double cpu_avg = cpu_work_frames > 0 ? cpu_work_ms_sum / static_cast<double>(cpu_work_frames) : 0.0;
+                    __android_log_print(ANDROID_LOG_INFO, "HailstonePerf",
+                                        "viewer_frames: zone=%s lighting=%s mean_ms=%.3f fps=%.1f cpu_ms=%.3f tris=%llu calls=%llu shadow_tris=%llu shadow_calls=%llu",
+                                        opts.zone.c_str(), opts.modern ? "modern" : "classic", mean_ms, fps, cpu_avg,
+                                        static_cast<unsigned long long>(drawn.triangles),
+                                        static_cast<unsigned long long>(drawn.calls),
+                                        static_cast<unsigned long long>(drawn.shadow_triangles),
+                                        static_cast<unsigned long long>(drawn.shadow_calls));
+#endif
                 }
+                if (const std::string fsr3 = vk.fsr3_timing(); !fsr3.empty()) log::info("FSR 3.1 GPU time: {}", fsr3);
+                emit_gpu_summary();
                 if (vk.frame_gen_active())
                     log::info("frame generation: {} in-between frames presented in frames {}..{}", generated_frames,
                               timed_from, frame - 1);
@@ -1334,7 +1389,19 @@ int main(int argc, char** argv) {
             double t = std::chrono::duration<double>(now - start).count();
             // The viewer's zone is loaded before the loop: ready from the first frame (whose time is the load's).
             if (bench.add(frame > 0, t, dt * 1000.0f)) {
-                log::info("{}", app::bench_line(opts.zone, app::bench_stats(bench.times()), app::bench_memory(vk)));
+                const std::string line = app::bench_line(opts.zone, app::bench_stats(bench.times()), app::bench_memory(vk));
+                log::info("{}", line);
+#ifdef __ANDROID__
+                const double cpu_avg = cpu_work_frames > 0 ? cpu_work_ms_sum / static_cast<double>(cpu_work_frames) : 0.0;
+                __android_log_print(ANDROID_LOG_INFO, "HailstonePerf",
+                                    "%s lighting=%s cpu_ms=%.3f tris=%llu calls=%llu shadow_tris=%llu shadow_calls=%llu",
+                                    line.c_str(), opts.modern ? "modern" : "classic", cpu_avg,
+                                    static_cast<unsigned long long>(drawn.triangles),
+                                    static_cast<unsigned long long>(drawn.calls),
+                                    static_cast<unsigned long long>(drawn.shadow_triangles),
+                                    static_cast<unsigned long long>(drawn.shadow_calls));
+#endif
+                emit_gpu_summary();
                 break;
             }
             if (opts.frame_dt > 0.0f) {
@@ -1440,7 +1507,9 @@ int main(int argc, char** argv) {
                 view = fog_frame.view;
             }
             vk.set_gpu_timing(opts.gpu_timing);
+            const auto viewer_wait_start = std::chrono::steady_clock::now();
             auto f = vk.begin_frame_commands();
+            const auto viewer_wait_end = std::chrono::steady_clock::now();
             if (!f) {
                 if (ui_layer) ui_layer->end_frame_without_render();
                 continue;
@@ -1602,10 +1671,17 @@ int main(int argc, char** argv) {
             vk.gpu_mark(*f, "sky prepare (clouds)");
             // The plain camera first: begin_scene hands it to the scene's shaders for their own motion.
             if (zone_renderer) vk.set_temporal_view(camera.view(), camera.projection(width, height, draw_view.far_plane));
+            const bool need_water_color = zone_renderer && opts.modern && zone_renderer->has_water();
+            const bool need_translucent =
+                need_water_color ||
+                (zone_renderer && opts.modern &&
+                 ((zone_particles && !zone_particles->empty()) || (fire_renderer && !opts.fires.empty()) ||
+                  (bolt_renderer && !bolt_pieces.empty()) || (fx_renderer && fx_particles && !fx_particles->emitters().empty())));
             vk.begin_scene(*f, glm::vec4(water_color                                               ? *water_color
                                          : opts.modern && render::horizon_open_below(zone->name) ? render::open_sky_below(render::daylight(sky_hour, true, moon_phase, blood_moon).to_sun)
                                                                                                  : view.fog_color,
-                                         1.0f));
+                                         1.0f),
+                           need_translucent);
             if (zone_renderer && opts.modern) {
                 vk.set_ao_view(camera.ao_view(width, height, draw_view.far_plane));
                 if (zone_renderer->horizon_build() != zone_fog_build) {
@@ -1670,7 +1746,7 @@ int main(int argc, char** argv) {
                     // Before the colour copy (water reflects the sky) and every translucent draw.
                     if (!background_first) draw_background();
                     vk.gpu_mark(*f, "sky");
-                    vk.begin_translucent(*f);
+                    if (need_translucent) vk.begin_translucent(*f, need_water_color);
                     zone_renderer->draw(*f, vp, camera.position, draw_view, t, render::ZonePhase::Translucent);
                     vk.gpu_mark(*f, "depth copy, translucent");
                 } else {
@@ -1731,15 +1807,30 @@ int main(int argc, char** argv) {
                     plate.color = IM_COL32(255, 0, 255, 255);
                     plate_layer->draw(plate);
                 }
+                plate_layer->end();
                 plate_ui->render(*f);
             }
             if (ui_layer) ui_layer->render(*f);
+            const auto viewer_cpu_end = std::chrono::steady_clock::now();
+            const bool timing_now = (opts.frames && frame >= timed_from) ||
+                                    (opts.bench_frames > 0 && !bench.times().empty());
+            if (timing_now) {
+                cpu_work_ms_sum +=
+                    std::chrono::duration<double, std::milli>(viewer_wait_start - viewer_cpu_start).count() +
+                    std::chrono::duration<double, std::milli>(viewer_cpu_end - viewer_wait_end).count();
+                ++cpu_work_frames;
+            }
             vk.end_frame(*f);
+#ifdef __ANDROID__
+            if (frame == 10) vk.flush_pipeline_cache();
+#endif
             if (opts.frames && frame >= timed_from && vk.frame_generated()) ++generated_frames;
             // The frames read back since (a frame or two behind), from the timed ones on.
             if (vk.gpu_sections_serial() != gpu_serial) {
                 gpu_serial = vk.gpu_sections_serial();
-                if (opts.frames && frame >= timed_from + 2) {
+                const bool collect_gpu = (opts.frames && frame >= timed_from + 2) ||
+                                         (opts.bench_frames > 0 && bench.times().size() >= 2);
+                if (collect_gpu) {
                     ++gpu_frames;
                     for (const auto& s : vk.gpu_sections()) {
                         auto it = std::find_if(gpu_totals.begin(), gpu_totals.end(),

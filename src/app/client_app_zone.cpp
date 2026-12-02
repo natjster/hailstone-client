@@ -341,6 +341,9 @@ void ClientApp::update_zone_settle() {
                   double(caches.model_other_bytes) / mib);
     }
     loading_since_.reset();
+#ifdef __ANDROID__
+    vk_.flush_pipeline_cache();
+#endif
     // The zone-in clocks (the input script's, the test drivers') start as the world shows.
     zone_entered_ = now;
 }

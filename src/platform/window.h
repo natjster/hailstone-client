@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -19,6 +21,10 @@ struct SDL_Window;
 struct SDL_Joystick;
 struct SDL_Gamepad;
 union SDL_Event;
+#ifdef __ANDROID__
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+#endif
 
 namespace hailstone::platform {
 
@@ -181,6 +187,17 @@ public:
     // Called with every SDL event before the window handles it (e.g. by the UI layer).
     using EventListener = std::function<void(const SDL_Event&)>;
     void set_event_listener(EventListener listener) { listener_ = std::move(listener); }
+#ifdef __ANDROID__
+    // Lifecycle hooks driven from SDL's Android event watch (WILL_ENTER_BACKGROUND runs synchronously before
+    // Android destroys the ANativeWindow; DID_ENTER_FOREGROUND marks the surface ready for recreation).
+    void set_lifecycle_callbacks(std::function<void()> on_background, std::function<void()> on_foreground);
+    bool backgrounded() const { return backgrounded_.load(std::memory_order_acquire); }
+    bool take_foreground_pending() { return foreground_pending_.exchange(false, std::memory_order_acq_rel); }
+    // Android high-refresh surface frame-rate vote and ADPF (APerformanceHintManager) frame work reporting.
+    void apply_android_frame_rate() const;
+    void set_android_perf_threads(std::span<const std::int32_t> worker_tids);
+    void report_android_frame_work(std::int64_t work_ns, float target_fps);
+#endif
     // ProcessMouseInput @0x5f9e30 without MouseRightHanded (0xddf744): the left and right buttons trade places, for
     // the windows (the listener's events) and the game alike.
     void set_swap_mouse_buttons(bool swap) { swap_buttons_ = swap; }
@@ -283,6 +300,17 @@ private:
     FastPointer fast_;
     bool fast_left_ = false;  // the window's cursor was pushed out: not taken again until the mouse comes back
     float pushed_x_ = -1.0f, pushed_y_ = -1.0f; // push_mouse_motion's last place (its events' relative motion)
+#ifdef __ANDROID__
+    static bool android_event_watch(void* userdata, SDL_Event* event);
+    std::atomic<bool> backgrounded_{false};
+    std::atomic<bool> foreground_pending_{false};
+    std::mutex lifecycle_mutex_;
+    std::function<void()> on_background_;
+    std::function<void()> on_foreground_;
+    APerformanceHintManager* perf_manager_ = nullptr;
+    APerformanceHintSession* perf_session_ = nullptr;
+    std::int64_t perf_target_ns_ = 0;
+#endif
 };
 
 } // namespace hailstone::platform

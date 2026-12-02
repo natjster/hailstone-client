@@ -391,7 +391,7 @@ const ui::UiPack* ClientApp::ui_pack_for_screen(const ui::UiPack* selected) cons
     for (const auto& id : selected->base_ids)
         if (const auto* base = ui::find_ui_pack_exact(ui_packs_, id); base && base->available && ui::trusted_ui_pack(*base))
             return base;
-    return ui::find_ui_pack(ui_packs_, "modern");
+    return ui::find_ui_pack(ui_packs_, ui::kDefaultUiPack);
 }
 
 void ClientApp::follow_ui_pack_screen() {
@@ -442,7 +442,7 @@ ui::lua::LuaUi::DataRoots ClientApp::ui_data_roots(const ui::UiPack* pack) const
 }
 
 void ClientApp::use_ui_pack(std::string_view id, bool force) {
-    const auto requested = id.empty() ? config_.get_string("ui.name", "modern") : std::string(id);
+    const auto requested = id.empty() ? config_.get_string("ui.name", ui::kDefaultUiPack) : std::string(id);
     // Every entrypoint, including Login's direct presenter switch, sees current policy before choosing a VM.
     // Copy the requested ID first: refreshing the registry may replace the storage an incoming view references.
     refresh_ui_packs();

@@ -137,6 +137,13 @@ bool directory_at(const std::filesystem::path& path, bool private_leaf, UserSecu
     ::CloseHandle(file);
     return ok;
 }
+#elif defined(__ANDROID__)
+bool directory_at(const std::filesystem::path& path, bool private_leaf) {
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) return false;
+    if (private_leaf) return info.st_uid == ::geteuid();
+    return true;
+}
 #else
 // True when `gid` is the owner's own user-private group (user_private_group). Most Linux distributions give every
 // user such a group and default to umask 002, so a user's own folders are group-writable even though nobody else can
@@ -191,6 +198,18 @@ bool directory_at(const std::filesystem::path& path, bool private_leaf) {
 bool directory_chain(const std::filesystem::path& path, bool create, bool private_leaf) {
     const auto absolute = absolute_path(path);
     if (!absolute) return false;
+#if defined(__ANDROID__)
+    // Android sandboxes app storage under /data/user/0 (owned by system, uid 1000) and external storage under
+    // FUSE/sdcardfs, so walking ancestors from / for root-or-self ownership rejects every valid app path.
+    if (create) {
+        std::error_code ec;
+        std::filesystem::create_directories(*absolute, ec);
+        if (ec) return false;
+        if (private_leaf) (void)::chmod(absolute->c_str(), 0700);
+    }
+    if (!directory_at(*absolute, private_leaf)) return false;
+    return !private_leaf || *absolute != absolute->root_path();
+#else
 #if defined(_WIN32)
     UserSecurity user;
     if ((create || private_leaf) && !user.initialize()) return false;
@@ -215,6 +234,7 @@ bool directory_chain(const std::filesystem::path& path, bool create, bool privat
     }
     // A filesystem root must never become a cache leaf.
     return !private_leaf || *absolute != absolute->root_path();
+#endif
 }
 
 bool same_directory(const std::filesystem::path& a, const std::filesystem::path& b) {

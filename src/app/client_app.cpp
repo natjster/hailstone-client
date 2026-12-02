@@ -13,6 +13,10 @@
 #include "game/visual_surface_patch.h"
 #include "game/zone_exits.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace hailstone::app {
 
 namespace client_internal {
@@ -43,6 +47,9 @@ int ClientApp::run() {
         workers_ = std::make_unique<core::WorkerPool>(count);
         core::set_workers(workers_.get());
         log::info("worker threads: {}", count);
+#ifdef __ANDROID__
+        window_.set_android_perf_threads(workers_->thread_ids());
+#endif
         // The scene's draws recorded on them (render/scene_recorder.h): display.parallel_record, 0 for inline.
         parallel_record_ = config_.get_bool("display.parallel_record", true);
         particle_offscreen_hold_ = config_.get_bool("display.particle_offscreen_hold", true);
@@ -76,6 +83,9 @@ int ClientApp::run() {
             platform::precise_sleep_until(frame_deadline);
         }
         perf_ui_.mark(FramePhase::Sleep);
+#ifdef __ANDROID__
+        const auto android_work_start = Clock::now();
+#endif
         if (!opts_.screenshot.empty() && opts_.frames && frame == opts_.frames - 1) vk_.request_screenshot(opts_.screenshot);
         screenshot_this_frame_ = false;
         if (window_.input().key_pressed[0xb7] && print_screen_takes_screenshot()) take_screenshot();
@@ -103,7 +113,11 @@ int ClientApp::run() {
         double t = std::chrono::duration<double>(now - start).count();
         if (!bench_left_at && bench.add(screen_ == Screen::InGame && player_ready_ && !zone_settling(), t, frame_ms)) {
             const std::string zone = conn_ ? conn_->world().zone_short_name : std::string();
-            log::info("{}", bench_line(zone, bench_stats(bench.times()), bench_memory(vk_)));
+            const std::string line = bench_line(zone, bench_stats(bench.times()), bench_memory(vk_));
+            log::info("{}", line);
+#ifdef __ANDROID__
+            __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "%s", line.c_str());
+#endif
             log_memory("bench", true);
             bench_left_at = t;
             window_close_request();
@@ -337,6 +351,7 @@ int ClientApp::run() {
             }
             perf.camera = camera_.position;
             perf.display = glm::vec2(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+            perf_ui_.update_telemetry(perf);
             if (ui_.visible()) perf_ui_.draw(perf);
             lap.mark("perf window");
         }
@@ -455,8 +470,14 @@ int ClientApp::run() {
             if (slot.view) slot.view->prepare(dt);
         // A frame not drawn (the background frame rate, or a minimised window) runs as one the GPU had no image for.
         const bool screenshot_frame = !opts_.screenshot.empty() && opts_.frames && frame == opts_.frames - 1;
-        vk_.set_gpu_timing(perf_ui_.open()); // the performance window's GPU passes
+        vk_.set_gpu_timing(perf_ui_.want_gpu_timing()); // the performance window's or telemetry's GPU passes
+#ifdef __ANDROID__
+        const auto android_wait_start = Clock::now();
+#endif
         auto f = pace.draw || screenshot_frame ? vk_.begin_frame_commands() : std::nullopt;
+#ifdef __ANDROID__
+        const auto android_wait_end = Clock::now();
+#endif
         perf_ui_.mark(FramePhase::Wait);
         if (f) last_drawn = now;
         if (!f) {
@@ -819,6 +840,11 @@ int ClientApp::run() {
         // While it records in parallel, the laps below (frame_sections) time only the queuing ("... queued"); the
         // recording itself is in "scene record (opaque)" and "scene record".
         rec.begin_frame(*f, scene && parallel_record_);
+        const bool need_water_color = scene && modern && zone_renderer_ && zone_renderer_->has_water();
+        const bool need_translucent =
+            scene && (modern || (in_game && (target_ring_shown() || iso_marker_shown() || (iso() && iso_hover_.shown))));
+        const bool will_split =
+            need_translucent || (scene && world_decal_renderer_ && automation_ && !automation_->world_decals().empty());
         // The loading screen's backdrop is black (ui::loading_overlay's too, while the zone settles behind it).
         vk_.begin_scene(*f, screen_ == Screen::Loading ? glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)
                                                        : glm::vec4(under_water ? water_color
@@ -827,7 +853,8 @@ int ClientApp::run() {
                                                                    : modern && zone_ && render::horizon_open_below(zone_->name)
                                                                        ? render::open_sky_below(render::daylight(sky_hour, true, moon_phase_, blood_moon_).to_sun)
                                                                        : lit.fog_color,
-                                                                   1.0f));
+                                                                   1.0f),
+                        will_split);
         if (scene && modern) {
             vk_.set_ao_view(camera_.ao_view(width, height, lit.far_plane));
             // The zone's fog field, made again when the land was built anew (a new zone) or went.
@@ -984,10 +1011,10 @@ int ClientApp::run() {
             // The depth copy is taken before the grass: the target ring lies on the ground under it, not on the
             // blades (a ring traced over them twists into a coil). The water, drawn after the grass, still meets it
             // in the depth buffer.
-            if (modern || (in_game && (target_ring_shown() || iso_marker_shown() || (iso() && iso_hover_.shown)))) {
+            if (need_translucent) {
                 rec.flush(*f); // the opaque world, before its copies are taken
                 lap.mark("scene record (opaque)");
-                vk_.begin_translucent(*f);
+                vk_.begin_translucent(*f, need_water_color);
             }
             if (flora_renderer_ && grass_)
                 rec.add(*f, flora_renderer_.get(), [&](const render::FrameInfo& fr) {
@@ -1104,6 +1131,17 @@ int ClientApp::run() {
         ui_.render(*f);
         lap.mark("ImGui render");
         perf_ui_.mark(FramePhase::Record);
+#ifdef __ANDROID__
+        {
+            const auto android_work_end = Clock::now();
+            const auto active_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(android_wait_start - android_work_start).count() +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(android_work_end - android_wait_end).count();
+            const float target_hz = pace.cap > 0 ? static_cast<float>(pace.cap)
+                                                 : (window_.refresh_rate() > 0.0f ? window_.refresh_rate() : 60.0f);
+            window_.report_android_frame_work(active_ns, target_hz);
+        }
+#endif
         try {
             const auto outcome = vk_.end_frame(*f);
             if (in_game && automation_) automation_->world_finish(outcome.submitted, outcome.presented);

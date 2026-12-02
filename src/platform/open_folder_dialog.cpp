@@ -1,7 +1,9 @@
 #include "platform/open_folder_dialog.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
 #include <SDL3/SDL_error.h>
+#endif
+#ifdef _WIN32
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
@@ -131,6 +133,11 @@ void show_open_folder_dialog(SDL_DialogFileCallback callback, void* userdata, SD
         }
         static_cast<void>(f.release()); // show_sdl_dialog owns it now
     }).detach();
+#elif defined(__ANDROID__)
+    (void)window;
+    (void)start;
+    SDL_SetError("System folder picker is unavailable on Android; place EverQuest_RoF2 in app external storage or set assets.path in hailstone.ini");
+    callback(userdata, nullptr, -1);
 #else
     SDL_ShowOpenFolderDialog(callback, userdata, window, start, false);
 #endif

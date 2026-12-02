@@ -59,6 +59,8 @@ public:
     // `far_plane` the projection's (they give the scene's view depth from its depth buffer).
     void begin(const render::FrameInfo& frame, ImDrawList* dl, const glm::vec4& view, float near_plane, float far_plane);
     bool draw(const NameplateText& plate);
+    // Finishes the frame's plates: restores ImGui's pipeline once and flushes the UBO range in one call.
+    void end();
     // The name's box under pos: the widest line by the lines' height (what the overlap rules measure).
     glm::vec2 size_of(const NameplateText& plate) const;
     glm::vec4 bounds_of(const NameplateText& plate) const;
@@ -84,6 +86,7 @@ private:
         std::uint32_t index;
     };
     static void bind(const ImDrawList*, const ImDrawCmd* cmd);
+    static void bind_offset(const ImDrawList*, const ImDrawCmd* cmd);
     void create(const std::filesystem::path& shader_dir);
     bool paint(const NameplateText& plate) const;
     ImFont* font() const;
@@ -99,6 +102,7 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, render::VkContext::kFramesInFlight> sets_{};
+    std::array<VkImageView, render::VkContext::kFramesInFlight> bound_depth_views_{};
     std::array<VkBuffer, render::VkContext::kFramesInFlight> buffers_{};
     std::array<VmaAllocation, render::VkContext::kFramesInFlight> allocations_{};
     std::array<void*, render::VkContext::kFramesInFlight> mapped_{};
@@ -114,6 +118,7 @@ private:
     glm::vec4 view_{0.0f};
     glm::vec2 depth_terms_{0.0f};
     std::uint32_t plates_ = 0;
+    bool depth_bound_ = false;
 };
 
 } // namespace hailstone::app

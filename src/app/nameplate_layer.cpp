@@ -174,21 +174,26 @@ void NameplateLayer::begin(const render::FrameInfo& frame, ImDrawList* dl, const
     slot_ = frame.frame_slot;
     dl_ = dl;
     plates_ = 0;
+    depth_bound_ = false;
     if (!usable_) return;
     const ImVec2 fb = ImGui::GetIO().DisplayFramebufferScale;
     view_ = glm::vec4(view.x * fb.x, view.y * fb.y, view.z * fb.x, view.w * fb.y);
     // view depth = y / (d + x), reverse Z (FlyCamera::projection)
     depth_terms_ = {near_plane / (far_plane - near_plane), far_plane * near_plane / (far_plane - near_plane)};
     // The scene's depth, as the post pass reads it: the frame's own, valid from begin_overlay (which the UI's render
-    // calls before it runs ImGui's draw commands) to the end of the frame.
-    VkDescriptorImageInfo image{vk_.post_sampler(), vk_.overlay_depth_view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = sets_[slot_];
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &image;
-    vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+    // calls before it runs ImGui's draw commands) to the end of the frame. Only rewrite when the view changed.
+    const VkImageView depth_view = vk_.overlay_depth_view();
+    if (bound_depth_views_[slot_] != depth_view) {
+        VkDescriptorImageInfo image{vk_.post_sampler(), depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = sets_[slot_];
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &image;
+        vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+        bound_depth_views_[slot_] = depth_view;
+    }
 }
 
 void NameplateLayer::bind(const ImDrawList*, const ImDrawCmd* cmd) {
@@ -200,20 +205,41 @@ void NameplateLayer::bind(const ImDrawList*, const ImDrawCmd* cmd) {
     vkCmdBindDescriptorSets(rs->CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, l.layout_, 2, 1, &l.sets_[l.slot_], 1, &offset);
 }
 
+void NameplateLayer::bind_offset(const ImDrawList*, const ImDrawCmd* cmd) {
+    const auto* data = static_cast<const Callback*>(cmd->UserCallbackData);
+    const auto* rs = static_cast<const ImGui_ImplVulkan_RenderState*>(ImGui::GetPlatformIO().Renderer_RenderState);
+    NameplateLayer& l = *data->layer;
+    const std::uint32_t offset = static_cast<std::uint32_t>(data->index * l.stride_);
+    vkCmdBindDescriptorSets(rs->CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, l.layout_, 2, 1, &l.sets_[l.slot_], 1, &offset);
+}
+
 bool NameplateLayer::draw(const NameplateText& plate) {
     if (plate.canvas && (!supports_canvas() || plate.canvas->hide)) return false;
     if (usable_ && depth_test_ && !plate.through_walls && plates_ >= kMaxPlates - (plate.target ? 0u : 1u)) return false;
     if (!usable_ || !depth_test_ || plate.through_walls) {
+        if (depth_bound_) {
+            dl_->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+            depth_bound_ = false;
+        }
         return paint(plate);
     }
     Params params{view_, glm::vec4(depth_terms_.x, depth_terms_.y, plate.depth, 3.0f), glm::vec4(occluded_alpha_, 0.0f, 0.0f, 0.0f)};
     std::memcpy(static_cast<char*>(mapped_[slot_]) + plates_ * stride_, &params, sizeof(params));
-    vmaFlushAllocation(allocator_, allocations_[slot_], plates_ * stride_, sizeof(params));
     Callback data{this, plates_++};
-    dl_->AddCallback(&NameplateLayer::bind, &data, sizeof(data)); // ImGui keeps a copy of the data
-    const bool painted = paint(plate);
-    dl_->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);   // and ImGui's own pipeline again
-    return painted;
+    dl_->AddCallback(depth_bound_ ? &NameplateLayer::bind_offset : &NameplateLayer::bind, &data, sizeof(data));
+    depth_bound_ = true;
+    return paint(plate);
+}
+
+void NameplateLayer::end() {
+    if (!usable_) return;
+    if (depth_bound_ && dl_) {
+        dl_->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+        depth_bound_ = false;
+    }
+    if (plates_ > 0) {
+        vmaFlushAllocation(allocator_, allocations_[slot_], 0, plates_ * stride_);
+    }
 }
 
 ImFont* NameplateLayer::font() const { return style_.font ? style_.font : ImGui::GetFont(); }

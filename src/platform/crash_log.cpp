@@ -151,7 +151,7 @@ int read_build_id(dl_phdr_info* info, std::size_t, void*) {
 }
 #endif
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
 const char* signal_name(int sig) {
     switch (sig) {
     case SIGSEGV: return "SIGSEGV, invalid memory access";
@@ -191,7 +191,7 @@ void on_signal(int sig) {
     }
     std::raise(sig);
 }
-#else
+#elif defined(_WIN32)
 constexpr DWORD kCxxException = 0xe06d7363; // what MSVC throws a C++ exception as
 
 LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
@@ -420,7 +420,7 @@ void install_crash_handler(const std::filesystem::path& dir) {
     ULONG guarantee = kCrashStackSize;
     SetThreadStackGuarantee(&guarantee); // room for the handler after a stack overflow
     g_previous_filter = SetUnhandledExceptionFilter(on_exception);
-#else
+#elif !defined(__ANDROID__)
     // Its own stack, so a stack overflow's SIGSEGV can still be handled (the main thread's; every thread the client
     // starts makes a CrashStack first: the session, sound library, appearance jobs, neighbour zone, navigation,
     // add-on and updater workers).

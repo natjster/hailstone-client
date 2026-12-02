@@ -23,6 +23,13 @@
 #include <windows.h>
 #endif
 
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#include <android/performance_hint.h>
+#include <cmath>
+#include <unistd.h>
+#endif
+
 namespace hailstone::platform {
 
 namespace {
@@ -154,6 +161,15 @@ Window::Window(const WindowDesc& desc) {
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) log::warn("SDL gamepad support unavailable: {}", SDL_GetError());
 
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __ANDROID__
+    flags |= SDL_WINDOW_FULLSCREEN;
+    if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, desc.title.c_str());
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, desc.width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, desc.height);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, static_cast<Sint64>(flags));
+#else
     if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
     if (desc.hidden) flags |= SDL_WINDOW_HIDDEN;
     if (desc.maximized) flags |= SDL_WINDOW_MAXIMIZED;
@@ -168,6 +184,7 @@ Window::Window(const WindowDesc& desc) {
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, desc.position->first);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, desc.position->second);
     }
+#endif
     window_ = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (!window_) {
@@ -175,6 +192,17 @@ Window::Window(const WindowDesc& desc) {
         SDL_Quit();
         throw std::runtime_error("SDL_CreateWindow failed: " + err);
     }
+#ifdef __ANDROID__
+    SDL_AddEventWatch(&Window::android_event_watch, this);
+    int win_w = 0, win_h = 0, px_w = 0, px_h = 0;
+    SDL_GetWindowSize(window_, &win_w, &win_h);
+    SDL_GetWindowSizeInPixels(window_, &px_w, &px_h);
+    log::info("android window: {}x{} (pixels {}x{}, refresh {:.2f} Hz, content_scale {:.2f}, pixel_density {:.2f})",
+              win_w, win_h, px_w, px_h, refresh_rate(), content_scale(), pixel_density());
+    apply_android_frame_rate();
+    perf_manager_ = APerformanceHint_getManager();
+    set_android_perf_threads({});
+#endif
     // The normal place to come back to when it is maximized now (geometry() reads it from here on).
     SDL_GetWindowPosition(window_, &normal_.x, &normal_.y);
     normal_.width = desc.width;
@@ -224,6 +252,10 @@ WindowGeometry Window::geometry() const {
 }
 
 void Window::set_geometry(const WindowGeometry& g) {
+#ifdef __ANDROID__
+    (void)g;
+    return;
+#else
     SDL_RestoreWindow(window_);
     if (g.width > 0 && g.height > 0) {
         SDL_SetWindowSize(window_, g.width, g.height);
@@ -237,9 +269,99 @@ void Window::set_geometry(const WindowGeometry& g) {
     }
     if (g.maximized) SDL_MaximizeWindow(window_);
     SDL_SyncWindow(window_);
+#endif
 }
 
+#ifdef __ANDROID__
+void Window::apply_android_frame_rate() const {
+    if (!window_) return;
+    auto* nw = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (!nw) return;
+    float hz = refresh_rate();
+    if (hz <= 0.0f) hz = desktop_mode().refresh;
+    if (hz <= 0.0f) hz = 60.0f;
+    const std::int32_t rc = ANativeWindow_setFrameRateWithChangeStrategy(
+        nw, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT, ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+    if (rc != 0) log::warn("android: ANativeWindow_setFrameRateWithChangeStrategy({:.2f} Hz) returned {}", hz, rc);
+}
+
+void Window::set_android_perf_threads(std::span<const std::int32_t> worker_tids) {
+    if (!perf_manager_) return;
+    if (perf_session_) {
+        APerformanceHint_closeSession(perf_session_);
+        perf_session_ = nullptr;
+    }
+    std::vector<std::int32_t> tids;
+    tids.reserve(1 + worker_tids.size());
+    tids.push_back(static_cast<std::int32_t>(gettid()));
+    for (std::int32_t tid : worker_tids)
+        if (tid > 0 && std::find(tids.begin(), tids.end(), tid) == tids.end()) tids.push_back(tid);
+    float hz = refresh_rate();
+    if (hz < 30.0f) hz = desktop_mode().refresh;
+    if (hz < 30.0f) hz = 60.0f;
+    perf_target_ns_ = static_cast<std::int64_t>(std::llround(1'000'000'000.0 / static_cast<double>(hz)));
+    perf_session_ = APerformanceHint_createSession(perf_manager_, tids.data(), tids.size(), perf_target_ns_);
+    if (perf_session_)
+        log::info("android ADPF: performance hint session active ({} threads, target {:.2f} ms)",
+                  tids.size(), static_cast<double>(perf_target_ns_) / 1'000'000.0);
+    else
+        log::warn("android ADPF: APerformanceHint_createSession unavailable ({} threads)", tids.size());
+}
+
+void Window::report_android_frame_work(std::int64_t work_ns, float target_fps) {
+    if (!perf_session_ || work_ns <= 0) return;
+    if (target_fps >= 15.0f) {
+        const auto want_ns = static_cast<std::int64_t>(std::llround(1'000'000'000.0 / static_cast<double>(target_fps)));
+        if (std::abs(want_ns - perf_target_ns_) > 100'000) {
+            if (APerformanceHint_updateTargetWorkDuration(perf_session_, want_ns) == 0) perf_target_ns_ = want_ns;
+        }
+    }
+    APerformanceHint_reportActualWorkDuration(perf_session_, work_ns);
+}
+
+void Window::set_lifecycle_callbacks(std::function<void()> on_background, std::function<void()> on_foreground) {
+    std::lock_guard lock(lifecycle_mutex_);
+    on_background_ = std::move(on_background);
+    on_foreground_ = std::move(on_foreground);
+}
+
+bool Window::android_event_watch(void* userdata, SDL_Event* event) {
+    auto* self = static_cast<Window*>(userdata);
+    if (!self || !event) return true;
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        log::info("android lifecycle: WILL_ENTER_BACKGROUND");
+        self->backgrounded_.store(true, std::memory_order_release);
+        std::function<void()> cb;
+        {
+            std::lock_guard lock(self->lifecycle_mutex_);
+            cb = self->on_background_;
+        }
+        if (cb) cb();
+        log::flush();
+    } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        log::info("android lifecycle: DID_ENTER_FOREGROUND");
+        self->backgrounded_.store(false, std::memory_order_release);
+        self->foreground_pending_.store(true, std::memory_order_release);
+        std::function<void()> cb;
+        {
+            std::lock_guard lock(self->lifecycle_mutex_);
+            cb = self->on_foreground_;
+        }
+        if (cb) cb();
+    }
+    return true;
+}
+#endif
+
 Window::~Window() {
+#ifdef __ANDROID__
+    SDL_RemoveEventWatch(&Window::android_event_watch, this);
+    if (perf_session_) {
+        APerformanceHint_closeSession(perf_session_);
+        perf_session_ = nullptr;
+    }
+#endif
     close_gamepad();
     if (window_) SDL_DestroyWindow(window_);
     SDL_Quit();
@@ -363,6 +485,12 @@ bool Window::poll_events() {
                 if (auto b = pad_button_of(ev.gbutton.button)) {
                     auto i = static_cast<std::size_t>(*b);
                     (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? input_.pad.pressed : input_.pad.released)[i] = true;
+#ifdef __ANDROID__
+                    if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                        const char* btn = SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(ev.gbutton.button));
+                        log::debug("gamepad input: {} button {}", input_.pad.name, btn ? btn : "unknown");
+                    }
+#endif
                 }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -725,7 +853,12 @@ void Window::framebuffer_size(std::uint32_t& width, std::uint32_t& height) const
     height = static_cast<std::uint32_t>(h);
 }
 
-bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
+bool Window::minimized() const {
+#ifdef __ANDROID__
+    if (backgrounded_.load(std::memory_order_acquire)) return true;
+#endif
+    return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
+}
 
 float Window::content_scale() const {
     float s = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(window_));
@@ -814,6 +947,11 @@ WindowMode Window::mode() const {
 }
 
 void Window::set_mode(WindowMode mode, DisplayMode size) {
+#ifdef __ANDROID__
+    (void)mode;
+    (void)size;
+    return;
+#else
     if (mode == WindowMode::Windowed) {
         SDL_SetWindowFullscreen(window_, false);
         if (size.width > 0 && size.height > 0) {
@@ -839,6 +977,7 @@ void Window::set_mode(WindowMode mode, DisplayMode size) {
     }
     SDL_SetWindowFullscreen(window_, true);
     SDL_SyncWindow(window_);
+#endif
 }
 
 std::vector<DisplayMode> Window::display_modes() const {
@@ -871,6 +1010,9 @@ std::vector<const char*> Window::required_instance_extensions() const {
 }
 
 VkSurfaceKHR Window::create_surface(VkInstance instance) const {
+#ifdef __ANDROID__
+    apply_android_frame_rate();
+#endif
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(window_, instance, nullptr, &surface))
         throw std::runtime_error(std::string("SDL_Vulkan_CreateSurface: ") + SDL_GetError());

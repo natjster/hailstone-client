@@ -21,6 +21,7 @@
 
 namespace hailstone::platform {
 
+#ifndef __ANDROID__
 namespace {
 
 // "http" or "https" for an address this fetches; "" for any other.
@@ -44,6 +45,7 @@ bool is_2xx(int status) { return status >= 200 && status < 300; }
 std::string status_error(int status) { return "the server answered HTTP " + std::to_string(status); }
 
 } // namespace
+#endif
 
 #ifdef _WIN32
 
@@ -321,6 +323,21 @@ HttpGetResult http_get(const std::string& url, const HttpGetOptions& options,
     }
     r.ok = true;
     return done(r);
+}
+
+#elif defined(__ANDROID__)
+
+bool http_available(std::string* why) {
+    if (why) *why = "HTTPS downloads are disabled in this Android v1 build";
+    return false;
+}
+
+HttpGetResult http_get(const std::string&, const HttpGetOptions&,
+                       const std::function<bool(std::span<const std::byte>)>&,
+                       const std::function<bool(std::uint64_t, std::uint64_t)>&) {
+    HttpGetResult r;
+    r.error = "HTTPS downloads are disabled in this Android v1 build";
+    return r;
 }
 
 #else // libcurl

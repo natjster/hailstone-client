@@ -1,6 +1,13 @@
 # Compiles GLSL to SPIR-V with glslc (shaderc) or glslangValidator.
 
-find_program(HAILSTONE_GLSLC glslc)
+set(_hailstone_glslc_hints)
+if(ANDROID AND DEFINED ANDROID_NDK)
+  list(APPEND _hailstone_glslc_hints
+    "${ANDROID_NDK}/shader-tools/windows-x86_64"
+    "${ANDROID_NDK}/shader-tools/linux-x86_64"
+    "${ANDROID_NDK}/shader-tools/darwin-x86_64")
+endif()
+find_program(HAILSTONE_GLSLC glslc HINTS ${_hailstone_glslc_hints})
 find_program(HAILSTONE_GLSLANG NAMES glslangValidator glslang)
 if(NOT HAILSTONE_GLSLC AND NOT HAILSTONE_GLSLANG)
   message(FATAL_ERROR "Need glslc (shaderc) or glslangValidator to compile shaders")

@@ -31,6 +31,7 @@ bool open_file(const std::filesystem::path& path);
 void set_file_limit(std::uint64_t bytes);
 // The file the log writes to (empty when none).
 std::filesystem::path file_path();
+void flush();
 void close_file();
 // The last lines written (at most 16, each cut to 199 characters), oldest first, one per line, into `out` (always
 // NUL-terminated); the length written. It takes no lock and allocates nothing, so a crash handler may call it

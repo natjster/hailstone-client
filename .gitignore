@@ -18,3 +18,11 @@ __pycache__/
 /.docker/
 # luac -p writes this in the folder it runs in
 luac.out
+# Android build outputs and local machine configuration
+/android/local.properties
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/app/src/debug/jniLibs/
+

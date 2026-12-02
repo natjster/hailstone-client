@@ -248,8 +248,8 @@ struct LoginView {
     // The user interface used on this server (ServerProfile::ui): one of ui_packs, by id. A server without its own
     // (and a new one) shows default_ui, hailstone.ini ui.name.
     std::vector<UiPack> ui_packs;
-    std::string default_ui = "modern";
-    std::string ui = "modern";
+    std::string default_ui = kDefaultUiPack;
+    std::string ui = kDefaultUiPack;
     // A test login's server (--host/--port): no profile is picked or saved, and the profile controls are hidden.
     bool transient = false;
     // The game files every server's own files go over: the folder in use first, then the ones used before.

@@ -1390,7 +1390,7 @@ bool load_login_settings(LoginView& view, Config& config, const std::filesystem:
                          const std::filesystem::path& eqhost) {
     view.servers_dir = servers;
     view.profiles = list_profiles(servers);
-    view.default_ui = config.get_string("ui.name", "modern");
+    view.default_ui = config.get_string("ui.name", kDefaultUiPack);
     bool changed = false;
     if (view.profiles.empty() && config.get("login.host")) {
         // The settings of before the server profiles: login.host, login.port, login.username, login.remember.

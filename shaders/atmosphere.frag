@@ -223,13 +223,13 @@ float disc(vec3 dir, vec3 centre, float radius, float pixel, out float r) {
 
 // The sun: a disc larger than the real one (0.9 degrees across), darker towards its edge (limb darkening),
 // as bright as the light that gets through the air, so it reddens at the horizon and blooms.
-vec3 sun_disc(vec3 dir, vec3 sun, float pixel, vec3 transmit) {
+vec3 sun_disc(vec3 dir, vec3 sun, float pixel, float mie_scale) {
     float r;
     float inside = disc(dir, sun, 0.008, pixel, r);
     if (inside <= 0.0) return vec3(0.0);
     float mu = sqrt(max(1.0 - r * r, 0.0));
     float limb = 1.0 - 0.6 * (1.0 - mu);
-    return transmit * 600.0 * limb * inside;
+    return sun_transmittance(sun, mie_scale) * 600.0 * limb * inside;
 }
 
 // The moon (render::moon_direction): larger than the sun (1.6 degrees across), grey with darker seas (noise on its
@@ -297,7 +297,7 @@ void main() {
     }
 
     // The sun and moon.
-    if (dir.z > -0.02) color += sun_disc(dir, sun, pixel, sun_transmittance(sun, pc.to_sun.w)) * (1.0 - cover) + moon;
+    if (dir.z > -0.02) color += sun_disc(dir, sun, pixel, pc.to_sun.w) * (1.0 - cover) + moon;
 
     // A storm greys the sky over; the lightning lights it.
     float storm = pc.params.z;

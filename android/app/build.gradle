@@ -1,0 +1,178 @@
+import java.security.MessageDigest
+
+plugins {
+    id 'com.android.application'
+}
+
+def repoRoot = rootProject.projectDir.parentFile
+def sdlJavaDir = layout.buildDirectory.dir("generated/sdl3_java").get().asFile
+def shaderStageDir = layout.buildDirectory.dir("generated/hailstone_shaders").get().asFile
+def assetStageDir = layout.buildDirectory.dir("generated/hailstone_assets").get().asFile
+
+android {
+    namespace 'org.projecthailstone.hailstone'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '30.0.16248370'
+
+    defaultConfig {
+        applicationId 'org.projecthailstone.hailstone'
+        minSdk 33
+        targetSdk 35
+        versionCode 1
+        versionName '0.7.4-beta'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                targets 'main'
+                arguments '-DANDROID_STL=c++_shared',
+                          '-DANDROID_PLATFORM=android-33',
+                          '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+                          '-DHAILSTONE_BUILD_TESTS=OFF',
+                          '-DHAILSTONE_BROWSER=OFF',
+                          '-DHAILSTONE_ACTORS_ZMQ=OFF',
+                          '-DHAILSTONE_M2=OFF',
+                          '-DHAILSTONE_UPDATE_KEY=',
+                          "-DHAILSTONE_ANDROID_SDL_JAVA_DIR=${sdlJavaDir.absolutePath.replace('\\', '/')}",
+                          "-DHAILSTONE_ANDROID_SHADER_STAGE_DIR=${shaderStageDir.absolutePath.replace('\\', '/')}"
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            jniDebuggable true
+        }
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            externalNativeBuild {
+                cmake {
+                    arguments '-DCMAKE_BUILD_TYPE=Release'
+                }
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../../CMakeLists.txt')
+            version '3.31.6'
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += [sdlJavaDir]
+            assets.srcDirs += [assetStageDir]
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+android.applicationVariants.configureEach { variant ->
+    def variantCap = variant.name.capitalize()
+    def isDebug = variant.buildType.name == 'debug'
+
+    variant.javaCompileProvider.configure {
+        dependsOn(tasks.matching {
+            isDebug ? it.name.startsWith('configureCMakeDebug')
+                    : (it.name.startsWith('configureCMakeRelWithDebInfo') || it.name.startsWith('configureCMakeRelease'))
+        })
+    }
+
+    def stageTask = tasks.register("stageHailstone${variantCap}Assets") {
+        dependsOn(tasks.matching { it.name == "externalNativeBuild${variantCap}" })
+        doLast {
+            if (!shaderStageDir.exists() || shaderStageDir.listFiles()?.length == 0) {
+                throw new GradleException("Compiled SPIR-V shaders not found in ${shaderStageDir}")
+            }
+            delete(assetStageDir)
+            assetStageDir.mkdirs()
+
+            copy {
+                from(shaderStageDir) {
+                    include '*.spv'
+                }
+                into(new File(assetStageDir, 'shaders'))
+            }
+            copy {
+                from(new File(repoRoot, 'ui/gamepad'))
+                into(new File(assetStageDir, 'ui/gamepad'))
+            }
+            copy {
+                from(new File(repoRoot, 'ui/modern'))
+                into(new File(assetStageDir, 'ui/modern'))
+            }
+            for (String folder : ['icons', 'pictures', 'flora', 'fonts']) {
+                def src = new File(repoRoot, folder)
+                if (src.isDirectory()) {
+                    copy {
+                        from(src)
+                        into(new File(assetStageDir, folder))
+                    }
+                }
+            }
+            def changelog = new File(repoRoot, 'CHANGELOG.md')
+            if (changelog.isFile()) {
+                copy {
+                    from(changelog)
+                    into(assetStageDir)
+                }
+            }
+
+            def allFiles = []
+            assetStageDir.eachFileRecurse { f ->
+                if (f.isFile() && f.name != 'assets_manifest.txt') {
+                    def rel = assetStageDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                    allFiles.add(rel)
+                }
+            }
+            allFiles.sort()
+
+            def digest = MessageDigest.getInstance('SHA-256')
+            allFiles.each { rel ->
+                def f = new File(assetStageDir, rel)
+                digest.update((rel + "\n").getBytes('UTF-8'))
+                digest.update(f.bytes)
+            }
+            def stamp = digest.digest().collect { String.format('%02x', it) }.join('').substring(0, 24)
+
+            def manifest = new File(assetStageDir, 'assets_manifest.txt')
+            manifest.withWriter('UTF-8') { w ->
+                w.write("stamp=${android.defaultConfig.versionName}-${stamp}\n")
+                allFiles.each { rel ->
+                    w.write(rel + "\n")
+                }
+            }
+            if (!new File(assetStageDir, 'shaders/post.vert.spv').isFile() ||
+                !new File(assetStageDir, 'ui/gamepad/ui.ini').isFile()) {
+                throw new GradleException("Staged Hailstone assets incomplete in ${assetStageDir}")
+            }
+            logger.lifecycle("Staged ${allFiles.size()} Hailstone APK assets (stamp=${stamp})")
+        }
+    }
+
+    variant.mergeAssetsProvider.configure {
+        dependsOn(stageTask)
+    }
+}
+
+dependencies {
+}
