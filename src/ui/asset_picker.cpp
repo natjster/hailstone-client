@@ -145,11 +145,7 @@ AssetPickerAction asset_picker_screen(AssetPickerView& view, bool dialog_open) {
     ImGui::Spacing();
 
     // The folder: typed (Enter checks it) or chosen with the system's dialog.
-#ifdef __ANDROID__
-    const char* browse = "Check";
-#else
     const char* browse = "Choose folder...";
-#endif
     float browse_w = ImGui::CalcTextSize(browse).x + ImGui::GetStyle().FramePadding.x * 2.0f;
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browse_w - ImGui::GetStyle().ItemSpacing.x);
     std::string typed = view.folder;
@@ -161,14 +157,14 @@ AssetPickerAction asset_picker_screen(AssetPickerView& view, bool dialog_open) {
         view.check.reset();
     }
     ImGui::SameLine();
-#ifdef __ANDROID__
-    if (ImGui::Button(browse)) set_picker_folder(view, view.folder);
-#else
     ImGui::BeginDisabled(dialog_open);
     if (ImGui::Button(browse)) action = AssetPickerAction::Browse;
     ImGui::EndDisabled();
-#endif
-    if (!view.error.empty()) ImGui::TextColored(kErrorColor, "The folder dialog failed: %s", view.error.c_str());
+    if (!view.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+        ImGui::TextWrapped("The folder dialog failed: %s", view.error.c_str());
+        ImGui::PopStyleColor();
+    }
 
 #ifdef __ANDROID__
     if (const auto candidates = platform::android_rof2_candidates(); !candidates.empty()) {

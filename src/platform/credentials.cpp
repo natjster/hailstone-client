@@ -10,7 +10,10 @@
 #include <wincred.h>
 #elif defined(__APPLE__)
 #include <Security/Security.h>
-#elif !defined(__ANDROID__)
+#elif defined(__ANDROID__)
+#include <atomic>
+#include "platform/android_jni.h"
+#else
 #include <dlfcn.h>
 #endif
 
@@ -137,13 +140,139 @@ public:
 
 class SystemCredentials : public CredentialStore {
 public:
-    bool available() const override { return false; }
-    std::optional<std::string> load(std::string_view, std::string_view) override { return std::nullopt; }
-    bool save(std::string_view, std::string_view, std::string_view) override {
-        error_ = "saved passwords are not enabled in this Android v1 build";
+    bool available() const override {
+        if (cached_available_.load(std::memory_order_acquire)) return true;
+        if (!android_jni::credentials_ready()) return false;
+        android_jni::ScopedJniEnv jni;
+        if (!jni) return false;
+        JNIEnv* env = jni.get();
+        android_jni::ScopedLocalFrame frame(env, 16);
+        if (!frame.ok()) return false;
+        jobject activity = android_jni::get_android_activity(env);
+        if (!activity) return false;
+        const auto& cc = android_jni::credentials_classes();
+        const jboolean ok = env->CallStaticBooleanMethod(cc.cls, cc.is_available, activity);
+        if (env->ExceptionCheck()) {
+            log::warn("saved passwords: AndroidKeyStore check threw: {}", android_jni::take_java_exception(env));
+            return false;
+        }
+        if (ok == JNI_TRUE) {
+            cached_available_.store(true, std::memory_order_release);
+            return true;
+        }
         return false;
     }
-    bool erase(std::string_view, std::string_view) override { return true; }
+
+    std::optional<std::string> load(std::string_view server, std::string_view username) override {
+        error_.clear();
+        if (!android_jni::credentials_ready()) return std::nullopt;
+        android_jni::ScopedJniEnv jni;
+        if (!jni) return std::nullopt;
+        JNIEnv* env = jni.get();
+        android_jni::ScopedLocalFrame frame(env, 24);
+        if (!frame.ok()) return std::nullopt;
+        jobject activity = android_jni::get_android_activity(env);
+        if (!activity) return std::nullopt;
+        jbyteArray j_server = android_jni::bytes_to_jbytearray(env, server);
+        jbyteArray j_user = android_jni::bytes_to_jbytearray(env, username);
+        if (!j_server || !j_user) {
+            error_ = "out of JNI memory while loading saved password";
+            return std::nullopt;
+        }
+        const auto& cc = android_jni::credentials_classes();
+        auto result = static_cast<jobjectArray>(env->CallStaticObjectMethod(cc.cls, cc.load, activity, j_server, j_user));
+        if (env->ExceptionCheck()) {
+            error_ = android_jni::take_java_exception(env);
+            log::warn("saved passwords: {}", error_);
+            return std::nullopt;
+        }
+        if (!result || env->GetArrayLength(result) < 2) return std::nullopt;
+        auto j_pass = static_cast<jbyteArray>(env->GetObjectArrayElement(result, 0));
+        auto j_err = static_cast<jstring>(env->GetObjectArrayElement(result, 1));
+        if (j_err) {
+            error_ = android_jni::jstring_to_utf8(env, j_err);
+            log::warn("saved passwords: {}", error_);
+            return std::nullopt;
+        }
+        if (!j_pass) return std::nullopt;
+        return android_jni::jbytearray_to_bytes(env, j_pass);
+    }
+
+    bool save(std::string_view server, std::string_view username, std::string_view password) override {
+        error_.clear();
+        if (!android_jni::credentials_ready()) {
+            error_ = "AndroidKeyStore helper is unavailable";
+            return false;
+        }
+        android_jni::ScopedJniEnv jni;
+        if (!jni) {
+            error_ = "JNI environment is unavailable";
+            return false;
+        }
+        JNIEnv* env = jni.get();
+        android_jni::ScopedLocalFrame frame(env, 24);
+        if (!frame.ok()) {
+            error_ = "JNI local frame allocation failed";
+            return false;
+        }
+        jobject activity = android_jni::get_android_activity(env);
+        if (!activity) {
+            error_ = "Android activity context is unavailable";
+            return false;
+        }
+        jbyteArray j_server = android_jni::bytes_to_jbytearray(env, server);
+        jbyteArray j_user = android_jni::bytes_to_jbytearray(env, username);
+        jbyteArray j_pass = android_jni::bytes_to_jbytearray(env, password);
+        if (!j_server || !j_user || !j_pass) {
+            error_ = "out of JNI memory while saving password";
+            return false;
+        }
+        const auto& cc = android_jni::credentials_classes();
+        auto j_err = static_cast<jstring>(env->CallStaticObjectMethod(cc.cls, cc.save, activity, j_server, j_user, j_pass));
+        if (env->ExceptionCheck()) {
+            error_ = android_jni::take_java_exception(env);
+            log::warn("saved passwords: {}", error_);
+            return false;
+        }
+        if (j_err) {
+            error_ = android_jni::jstring_to_utf8(env, j_err);
+            log::warn("saved passwords: {}", error_);
+            return false;
+        }
+        cached_available_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool erase(std::string_view server, std::string_view username) override {
+        error_.clear();
+        if (!android_jni::credentials_ready()) return true;
+        android_jni::ScopedJniEnv jni;
+        if (!jni) return false;
+        JNIEnv* env = jni.get();
+        android_jni::ScopedLocalFrame frame(env, 24);
+        if (!frame.ok()) return false;
+        jobject activity = android_jni::get_android_activity(env);
+        if (!activity) return false;
+        jbyteArray j_server = android_jni::bytes_to_jbytearray(env, server);
+        jbyteArray j_user = android_jni::bytes_to_jbytearray(env, username);
+        if (!j_server || !j_user) return false;
+        const auto& cc = android_jni::credentials_classes();
+        auto j_err = static_cast<jstring>(env->CallStaticObjectMethod(cc.cls, cc.erase, activity, j_server, j_user));
+        if (env->ExceptionCheck()) {
+            error_ = android_jni::take_java_exception(env);
+            log::warn("saved passwords: {}", error_);
+            return false;
+        }
+        if (j_err) {
+            error_ = android_jni::jstring_to_utf8(env, j_err);
+            log::warn("saved passwords: {}", error_);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    mutable std::atomic<bool> cached_available_{false};
 };
 
 #else

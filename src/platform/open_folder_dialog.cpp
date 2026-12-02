@@ -3,6 +3,15 @@
 #if defined(_WIN32) || defined(__ANDROID__)
 #include <SDL3/SDL_error.h>
 #endif
+#ifdef __ANDROID__
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "platform/android_jni.h"
+#endif
 #ifdef _WIN32
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_properties.h>
@@ -108,6 +117,28 @@ void SDLCALL show_sdl_dialog(void* data) {
 }
 
 } // namespace
+#elif defined(__ANDROID__)
+namespace {
+
+struct PendingAndroidDialog {
+    SDL_DialogFileCallback callback = nullptr;
+    void* userdata = nullptr;
+};
+
+std::mutex g_android_dialog_mutex;
+std::unordered_map<std::uint64_t, PendingAndroidDialog> g_android_dialogs;
+std::atomic<std::uint64_t> g_next_android_dialog_id{1};
+
+bool take_pending_dialog(std::uint64_t id, PendingAndroidDialog& out) {
+    std::lock_guard lock(g_android_dialog_mutex);
+    auto it = g_android_dialogs.find(id);
+    if (it == g_android_dialogs.end()) return false;
+    out = it->second;
+    g_android_dialogs.erase(it);
+    return true;
+}
+
+} // namespace
 #endif
 
 void show_open_folder_dialog(SDL_DialogFileCallback callback, void* userdata, SDL_Window* window, const char* start) {
@@ -135,12 +166,74 @@ void show_open_folder_dialog(SDL_DialogFileCallback callback, void* userdata, SD
     }).detach();
 #elif defined(__ANDROID__)
     (void)window;
-    (void)start;
-    SDL_SetError("System folder picker is unavailable on Android; place EverQuest_RoF2 in app external storage or set assets.path in hailstone.ini");
-    callback(userdata, nullptr, -1);
+    if (!android_jni::folder_picker_ready()) {
+        SDL_SetError("Android folder picker JNI helper is unavailable");
+        callback(userdata, nullptr, -1);
+        return;
+    }
+    android_jni::ScopedJniEnv jni;
+    if (!jni) {
+        SDL_SetError("Android JNI environment is unavailable");
+        callback(userdata, nullptr, -1);
+        return;
+    }
+    JNIEnv* env = jni.get();
+    android_jni::ScopedLocalFrame frame(env, 16);
+    if (!frame.ok()) {
+        SDL_SetError("Android JNI local frame allocation failed");
+        callback(userdata, nullptr, -1);
+        return;
+    }
+    const std::uint64_t id = g_next_android_dialog_id.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(g_android_dialog_mutex);
+        g_android_dialogs.emplace(id, PendingAndroidDialog{callback, userdata});
+    }
+    jstring j_start = (start && *start) ? android_jni::utf8_to_jstring(env, start) : nullptr;
+    const auto& ac = android_jni::activity_classes();
+    const jboolean started = env->CallStaticBooleanMethod(ac.cls, ac.open_folder_picker, static_cast<jlong>(id), j_start);
+    if (env->ExceptionCheck()) {
+        const std::string ex = android_jni::take_java_exception(env);
+        PendingAndroidDialog pending;
+        if (take_pending_dialog(id, pending)) {
+            SDL_SetError("%s", ex.c_str());
+            pending.callback(pending.userdata, nullptr, -1);
+        }
+        return;
+    }
+    if (started != JNI_TRUE) {
+        PendingAndroidDialog pending;
+        if (take_pending_dialog(id, pending)) {
+            SDL_SetError("Could not launch Android folder picker activity");
+            pending.callback(pending.userdata, nullptr, -1);
+        }
+    }
 #else
     SDL_ShowOpenFolderDialog(callback, userdata, window, start, false);
 #endif
 }
 
 } // namespace hailstone::platform
+
+#ifdef __ANDROID__
+extern "C" JNIEXPORT __attribute__((visibility("default"), used)) void JNICALL
+Java_org_projecthailstone_hailstone_MainActivity_nativeOnFolderDialogResult(JNIEnv* env, jclass, jlong request_id,
+                                                                            jstring path, jstring error) {
+    hailstone::platform::PendingAndroidDialog pending;
+    if (!hailstone::platform::take_pending_dialog(static_cast<std::uint64_t>(request_id), pending) || !pending.callback) {
+        return;
+    }
+    if (path) {
+        const std::string chosen = hailstone::platform::android_jni::jstring_to_utf8(env, path);
+        const char* list[] = {chosen.c_str(), nullptr};
+        pending.callback(pending.userdata, list, -1);
+    } else if (error) {
+        const std::string msg = hailstone::platform::android_jni::jstring_to_utf8(env, error);
+        SDL_SetError("%s", msg.c_str());
+        pending.callback(pending.userdata, nullptr, -1);
+    } else {
+        const char* none[] = {nullptr};
+        pending.callback(pending.userdata, none, -1);
+    }
+}
+#endif
