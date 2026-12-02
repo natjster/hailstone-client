@@ -40,11 +40,20 @@ function(hailstone_add_shaders target)
   set(outputs)
   foreach(src ${ARGN})
     get_filename_component(name ${src} NAME)
+    get_filename_component(ext ${src} EXT)
     set(out ${HAILSTONE_SHADER_OUT}/${name}.spv)
-    if(HAILSTONE_GLSLC)
-      set(cmd ${HAILSTONE_GLSLC} --target-env=vulkan1.3 -O -I ${HAILSTONE_SHADER_INCLUDE_DIR} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+    # Compute shaders target Vulkan 1.2 (SPIR-V 1.5) so compilers emit OpExecutionMode LocalSize rather than
+    # SPIR-V 1.6 OpExecutionModeId LocalSizeId (which requires VK_KHR_maintenance4 and triggers a Qualcomm Adreno
+    # driver bug where compute dispatches such as clouds.comp silently produce zeroes).
+    if(ext STREQUAL ".comp")
+      set(target_env vulkan1.2)
     else()
-      set(cmd ${HAILSTONE_GLSLANG} -V --target-env vulkan1.3 -I${HAILSTONE_SHADER_INCLUDE_DIR} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+      set(target_env vulkan1.3)
+    endif()
+    if(HAILSTONE_GLSLC)
+      set(cmd ${HAILSTONE_GLSLC} --target-env=${target_env} -O -I ${HAILSTONE_SHADER_INCLUDE_DIR} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+    else()
+      set(cmd ${HAILSTONE_GLSLANG} -V --target-env ${target_env} -I${HAILSTONE_SHADER_INCLUDE_DIR} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
     endif()
     add_custom_command(OUTPUT ${out}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${HAILSTONE_SHADER_OUT}
@@ -62,11 +71,17 @@ endfunction()
 # A shared shader body compiled with a different policy. Preview fragments may write SampleMask; the world
 # variant must not declare it while fixed-function alpha-to-coverage is enabled on affected drivers.
 function(hailstone_add_shader_variant target name src)
+  get_filename_component(ext ${src} EXT)
   set(out ${HAILSTONE_SHADER_OUT}/${name}.spv)
-  if(HAILSTONE_GLSLC)
-    set(cmd ${HAILSTONE_GLSLC} --target-env=vulkan1.3 -O -I ${HAILSTONE_SHADER_INCLUDE_DIR} ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+  if(ext STREQUAL ".comp")
+    set(target_env vulkan1.2)
   else()
-    set(cmd ${HAILSTONE_GLSLANG} -V --target-env vulkan1.3 -I${HAILSTONE_SHADER_INCLUDE_DIR} ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+    set(target_env vulkan1.3)
+  endif()
+  if(HAILSTONE_GLSLC)
+    set(cmd ${HAILSTONE_GLSLC} --target-env=${target_env} -O -I ${HAILSTONE_SHADER_INCLUDE_DIR} ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+  else()
+    set(cmd ${HAILSTONE_GLSLANG} -V --target-env ${target_env} -I${HAILSTONE_SHADER_INCLUDE_DIR} ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src})
   endif()
   add_custom_command(OUTPUT ${out}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${HAILSTONE_SHADER_OUT} ${HAILSTONE_SHADER_RUN}
@@ -75,7 +90,7 @@ function(hailstone_add_shader_variant target name src)
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${src} ${HAILSTONE_SHADER_INCLUDES}
     COMMENT "Compiling shader variant ${name}"
     VERBATIM)
-  add_custom_target(${target} DEPENDS ${out})
+  add_custom_target(${target} DEPENDS ${outputs})
 endfunction()
 
 # AMD FSR 3.1's upscaler passes (third_party/fidelityfx, compute): each pass compiled once in the permutation
@@ -114,11 +129,11 @@ function(hailstone_add_fsr3_shaders target)
     set(src ${HAILSTONE_FSR3_DIR}/shaders/ffx_fsr3upscaler_${pass}_pass.glsl)
     set(out ${HAILSTONE_SHADER_OUT}/${name}.spv)
     if(HAILSTONE_GLSLC)
-      set(cmd ${HAILSTONE_GLSLC} -fshader-stage=comp --target-env=vulkan1.3 -O ${defines}
+      set(cmd ${HAILSTONE_GLSLC} -fshader-stage=comp --target-env=vulkan1.2 -O ${defines}
               -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=${sharpen}
               -I ${HAILSTONE_FSR3_DIR}/gpu -I ${HAILSTONE_FSR3_DIR}/gpu/fsr3upscaler -o ${out} ${src})
     else()
-      set(cmd ${HAILSTONE_GLSLANG} -V -S comp --target-env vulkan1.3 ${defines}
+      set(cmd ${HAILSTONE_GLSLANG} -V -S comp --target-env vulkan1.2 ${defines}
               -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=${sharpen}
               -I${HAILSTONE_FSR3_DIR}/gpu -I${HAILSTONE_FSR3_DIR}/gpu/fsr3upscaler -o ${out} ${src})
     endif()
