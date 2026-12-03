@@ -166,7 +166,7 @@ bool trusted_ui_pack(const UiPack& pack) {
 }
 
 const UiPack* find_ui_pack(const std::vector<UiPack>& packs, std::string_view id) {
-    for (std::string_view want : {id, std::string_view("modern")})
+    for (std::string_view want : {id, std::string_view(kDefaultUiPack)})
         for (const auto& p : packs)
             if (p.id == want && p.available) return &p;
     const auto first = std::find_if(packs.begin(), packs.end(), [](const UiPack& p) { return p.available; });

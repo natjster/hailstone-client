@@ -55,7 +55,12 @@ foreach(_old IN LISTS _hailstone_cache)
   endif()
 endforeach()
 
-option(HAILSTONE_BUILD_TESTS "Build unit tests" ON)
+if(ANDROID)
+  set(HAILSTONE_BUILD_TESTS_DEFAULT OFF)
+else()
+  set(HAILSTONE_BUILD_TESTS_DEFAULT ON)
+endif()
+option(HAILSTONE_BUILD_TESTS "Build unit tests" ${HAILSTONE_BUILD_TESTS_DEFAULT})
 option(HAILSTONE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 option(HAILSTONE_LIBFUZZER "Build libFuzzer targets (needs Clang; turns on HAILSTONE_SANITIZE)" OFF)
 if(HAILSTONE_LIBFUZZER)
@@ -77,7 +82,7 @@ option(HAILSTONE_CLANG_TIDY "Run clang-tidy on the engine, app and tools while b
 # The in-game browser's helper (tools/hailstone-web, docs/browser.md) on CEF's binary builds, fetched at configure
 # time (a few hundred MB). Off in sanitizer builds (CEF's binaries are not instrumented) and on macOS (its app bundles
 # are not done yet); without it pages open in the system's browser.
-if(HAILSTONE_SANITIZE OR APPLE)
+if(HAILSTONE_SANITIZE OR APPLE OR ANDROID)
   set(HAILSTONE_BROWSER_DEFAULT OFF)
 else()
   set(HAILSTONE_BROWSER_DEFAULT ON)
@@ -103,9 +108,32 @@ if(MSVC)
   endif()
 endif()
 
+if(ANDROID)
+  # Windows hosts building Android Release can exceed the 260-char MAX_PATH limit inside nested FetchContent
+  # submodules (e.g. dr_libs) under AGP's .cxx/Release/<hash>/arm64-v8a/_deps/.
+  if(CMAKE_HOST_WIN32 AND NOT DEFINED ENV{GIT_CONFIG_COUNT})
+    set(ENV{GIT_CONFIG_COUNT} "1")
+    set(ENV{GIT_CONFIG_KEY_0} "core.longpaths")
+    set(ENV{GIT_CONFIG_VALUE_0} "true")
+  endif()
+  # Release/RelWithDebInfo Android builds optimize the engine and every fetched third-party library
+  # (SDL3, ImGui, Lua, zlib-ng, Recast, Monocypher, cgltf) with -O3, -DNDEBUG, and ThinLTO.
+  # Line-table debug info stays in the local unstripped intermediates for profiling while AGP strips the APK.
+  # Mechanics files keep their per-source -ffp-contract=off override below; never pass global -ffast-math.
+  add_compile_options(
+    "$<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<COMPILE_LANGUAGE:C,CXX>>:-O3;-DNDEBUG;-flto=thin;-gline-tables-only>"
+  )
+  add_link_options(
+    "$<$<CONFIG:Release,RelWithDebInfo>:-flto=thin;-fuse-ld=lld>"
+  )
+endif()
+
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(SeparateSymbols) # before the dependencies: its compile options apply to them too
 include(Dependencies)
+if(ANDROID AND DEFINED HAILSTONE_ANDROID_SDL_JAVA_DIR AND EXISTS "${sdl3_SOURCE_DIR}/android-project/app/src/main/java")
+  file(COPY "${sdl3_SOURCE_DIR}/android-project/app/src/main/java/" DESTINATION "${HAILSTONE_ANDROID_SDL_JAVA_DIR}")
+endif()
 include(Shaders)
 
 if(MSVC)
@@ -833,6 +861,9 @@ if(WIN32)
   target_link_libraries(hailstone_engine PUBLIC ws2_32 advapi32 dbghelp winhttp ole32 shell32)
 elseif(APPLE)
   target_link_libraries(hailstone_engine PUBLIC "-framework Security" "-framework CoreFoundation")
+elseif(ANDROID)
+  target_sources(hailstone_engine PRIVATE src/platform/android_assets.cpp src/platform/android_jni.cpp)
+  target_link_libraries(hailstone_engine PUBLIC ${CMAKE_DL_LIBS} log android nativewindow)
 else()
   target_link_libraries(hailstone_engine PUBLIC ${CMAKE_DL_LIBS}) # libsecret, opened when first used (platform/credentials.h)
 endif()
@@ -933,30 +964,32 @@ if(EXISTS ${HAILSTONE_TREE_DIR} AND NOT IS_DIRECTORY ${HAILSTONE_TREE_DIR})
   file(REMOVE ${HAILSTONE_TREE_DIR})
 endif()
 
-# The example compiled plugin (plugins/example): plain C against sdk/hailstone_plugin.h, in build/hailstone/plugins.
-add_library(MQ2Example MODULE plugins/example/MQ2Example.c)
-target_include_directories(MQ2Example PRIVATE sdk)
-set_target_properties(MQ2Example PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/plugins$<0:>
-                                            RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/plugins$<0:>)
+if(NOT ANDROID)
+  # The example compiled plugin (plugins/example): plain C against sdk/hailstone_plugin.h, in build/hailstone/plugins.
+  add_library(MQ2Example MODULE plugins/example/MQ2Example.c)
+  target_include_directories(MQ2Example PRIVATE sdk)
+  set_target_properties(MQ2Example PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/plugins$<0:>
+                                              RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/plugins$<0:>)
 
-# HSMono (the MQ2Mono port), a repository of its own: built with the client when cloned into plugins/hsmono (ignored
-# here, as the server plugins below are).
-set(HSMONO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/plugins/hsmono")
-if(EXISTS "${HSMONO_DIR}/CMakeLists.txt")
-    message(STATUS "Found optional subproject: HSMono")
-    add_subdirectory("${HSMONO_DIR}")
+  # HSMono (the MQ2Mono port), a repository of its own: built with the client when cloned into plugins/hsmono (ignored
+  # here, as the server plugins below are).
+  set(HSMONO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/plugins/hsmono")
+  if(EXISTS "${HSMONO_DIR}/CMakeLists.txt")
+      message(STATUS "Found optional subproject: HSMono")
+      add_subdirectory("${HSMONO_DIR}")
+  endif()
+
+  # The example upscaler provider (plugins/example/upscaler): plain C against sdk/hailstone_upscaler.h, in
+  # build/hailstone/upscalers/example/example.<so|dll|dylib> (render/upscaler_provider.h finds it by its folder's name).
+  add_library(ExampleUpscaler MODULE plugins/example/upscaler/example.c)
+  target_include_directories(ExampleUpscaler PRIVATE sdk)
+  target_link_libraries(ExampleUpscaler PRIVATE Vulkan::Headers)
+  # (MSVC's import library and .exp go to a folder of the target's own: the test fixture below has the same name.)
+  set_target_properties(ExampleUpscaler PROPERTIES PREFIX "" OUTPUT_NAME example
+                        LIBRARY_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/upscalers/example$<0:>
+                        RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/upscalers/example$<0:>
+                        ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/upscaler-libs/ExampleUpscaler)
 endif()
-
-# The example upscaler provider (plugins/example/upscaler): plain C against sdk/hailstone_upscaler.h, in
-# build/hailstone/upscalers/example/example.<so|dll|dylib> (render/upscaler_provider.h finds it by its folder's name).
-add_library(ExampleUpscaler MODULE plugins/example/upscaler/example.c)
-target_include_directories(ExampleUpscaler PRIVATE sdk)
-target_link_libraries(ExampleUpscaler PRIVATE Vulkan::Headers)
-# (MSVC's import library and .exp go to a folder of the target's own: the test fixture below has the same name.)
-set_target_properties(ExampleUpscaler PROPERTIES PREFIX "" OUTPUT_NAME example
-                      LIBRARY_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/upscalers/example$<0:>
-                      RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}/upscalers/example$<0:>
-                      ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/upscaler-libs/ExampleUpscaler)
 
 # The server plugins are kept in repositories of their own and reach players as add-ons (docs/addons.md): the NMS
 # server's (projecthailstone/hailstone-nms) and the Project Triune server's (projecthailstone/hailstone-projecttriune,
@@ -967,101 +1000,120 @@ set_target_properties(ExampleUpscaler PROPERTIES PREFIX "" OUTPUT_NAME example
 set(HAILSTONE_HAS_NMS OFF)
 set(HAILSTONE_NMS_LOGIC)
 set(HAILSTONE_NMS_TESTS)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/plugins/nms/CMakeLists.txt)
+if(NOT ANDROID AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/plugins/nms/CMakeLists.txt)
   add_subdirectory(plugins/nms)
   set(HAILSTONE_HAS_NMS ON)
 endif()
 set(HAILSTONE_HAS_TRIUNE OFF)
 set(HAILSTONE_TRIUNE_LOGIC)
 set(HAILSTONE_TRIUNE_TESTS)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/plugins/projecttriune/CMakeLists.txt)
+if(NOT ANDROID AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/plugins/projecttriune/CMakeLists.txt)
   add_subdirectory(plugins/projecttriune)
   set(HAILSTONE_HAS_TRIUNE ON)
 endif()
 
-add_executable(hailstone src/app/main.cpp src/app/client_app.cpp src/app/client_app_ui.cpp src/app/client_app_draw.cpp src/app/target_ring.cpp src/app/client_app_input.cpp src/app/client_app_testdrive.cpp src/app/client_app_pick.cpp src/app/client_app_iso.cpp src/app/client_app_items.cpp src/app/client_app_player.cpp src/app/client_app_zone.cpp src/app/client_app_pregame.cpp src/app/client_app_options.cpp src/app/client_app_commands.cpp src/app/client_app_info.cpp src/app/client_app_web.cpp src/app/client_app_login.cpp src/app/client_app_gamepad.cpp src/app/client_app_bugreport.cpp src/app/client_app_update.cpp src/app/client_app_addons.cpp src/app/client_app_addon_upscaler.cpp src/app/input_script.cpp src/app/model_viewer.cpp ${HAILSTONE_WIN_MANIFEST} ${HAILSTONE_WIN_CLIENT_RESOURCES})
-target_sources(hailstone PRIVATE src/app/client_app_import.cpp)
-target_compile_options(hailstone PRIVATE ${HAILSTONE_WARNINGS})
-# Windows: a Release (or MinSizeRel) client is a GUI program, so no console window opens beside it; main() stays the
-# entry point. Other builds keep the console for the log. Errors that stop a start are shown in a dialog either way
-# (app/startup_error.h), and the log is in logs/hailstone.log.
-if(MSVC)
-  target_link_options(hailstone PRIVATE $<$<CONFIG:Release,MinSizeRel>:/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup>)
-endif()
-if(HAILSTONE_CLANG_TIDY)
-  set_target_properties(hailstone PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
-endif()
-target_link_libraries(hailstone PRIVATE hailstone_engine)
-set_target_properties(hailstone PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}$<0:>)
-hailstone_separate_symbols(hailstone)
-# Shaders are looked up next to the executable.
-add_custom_command(TARGET hailstone POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${HAILSTONE_SHADER_OUT} $<TARGET_FILE_DIR:hailstone>/shaders)
-if(WIN32)
-  add_custom_command(TARGET hailstone POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hailstone> $<TARGET_FILE_DIR:hailstone>
-    COMMAND_EXPAND_LISTS)
-endif()
-# The Lua UI packs (ui/<name>) next to the executable, kept in step with the source (cmake/SyncUiPacks.cmake): a
-# changed script is copied, a removed one deleted, the others left as they are (so the running client reloads only
-# what changed); other packs there are left alone.
-add_custom_command(TARGET hailstone POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/ui -DDST=$<TARGET_FILE_DIR:hailstone>/ui
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SyncUiPacks.cmake)
-add_custom_command(TARGET hailstone POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/icons $<TARGET_FILE_DIR:hailstone>/icons
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/pictures $<TARGET_FILE_DIR:hailstone>/pictures
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/flora $<TARGET_FILE_DIR:hailstone>/flora
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/fonts $<TARGET_FILE_DIR:hailstone>/fonts
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md $<TARGET_FILE_DIR:hailstone>)
-if(HAILSTONE_MOLTENVK_DYLIB)
-  add_custom_command(TARGET hailstone POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HAILSTONE_MOLTENVK_DYLIB} $<TARGET_FILE_DIR:hailstone>)
-endif()
+set(HAILSTONE_CLIENT_SOURCES
+  src/app/main.cpp src/app/client_app.cpp src/app/client_app_ui.cpp src/app/client_app_draw.cpp src/app/target_ring.cpp
+  src/app/client_app_input.cpp src/app/client_app_testdrive.cpp src/app/client_app_pick.cpp src/app/client_app_iso.cpp
+  src/app/client_app_items.cpp src/app/client_app_player.cpp src/app/client_app_zone.cpp src/app/client_app_pregame.cpp
+  src/app/client_app_options.cpp src/app/client_app_commands.cpp src/app/client_app_info.cpp src/app/client_app_web.cpp
+  src/app/client_app_login.cpp src/app/client_app_gamepad.cpp src/app/client_app_bugreport.cpp
+  src/app/client_app_update.cpp src/app/client_app_addons.cpp src/app/client_app_addon_upscaler.cpp
+  src/app/input_script.cpp src/app/model_viewer.cpp src/app/client_app_import.cpp)
 
-# cmake --install build --prefix <dir> gives the same folder: <dir>/hailstone(.exe), shaders/, ui/, icons/, pictures/, CHANGELOG.md and the shared
-# libraries the build made (SDL3 when it was fetched), found through an rpath of the binary's own folder. Only these
-# shipped parts are installed; an update replaces them and leaves the player's data beside them alone. The example
-# plugin is its own component (cmake --install build --component examples), and so are the server plugins when
-# checked out (--component nms, --component projecttriune). A release ships neither: they are add-ons.
-if(APPLE)
-  set_target_properties(hailstone PROPERTIES INSTALL_RPATH "@executable_path")
-elseif(UNIX)
-  set_target_properties(hailstone PROPERTIES INSTALL_RPATH "$ORIGIN")
-endif()
-install(TARGETS hailstone RUNTIME DESTINATION .)
-install(DIRECTORY ${HAILSTONE_SHADER_OUT}/ DESTINATION shaders FILES_MATCHING PATTERN "*.spv")
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui/ DESTINATION ui)
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/icons/ DESTINATION icons)
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/pictures/ DESTINATION pictures)
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flora/ DESTINATION flora)
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/fonts/ DESTINATION fonts) # with their OFL licences (THIRD_PARTY.md)
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md DESTINATION .) # the login screen's What's new
-# The licence (GPL-2.0-only, NOTICE.md) and the third-party notices travel with the binary.
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION . RENAME LICENSE.txt)
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.md ${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY.md DESTINATION .)
-if(HAILSTONE_MOLTENVK_DYLIB)
-  # macOS: Vulkan itself, beside the binary (platform/paths.h bundled_vulkan_library), with its licence.
-  install(FILES ${HAILSTONE_MOLTENVK_DYLIB} DESTINATION .)
-  install(FILES ${HAILSTONE_MOLTENVK_LICENSE} RENAME MoltenVK-LICENSE.txt DESTINATION .)
-endif()
-if(WIN32)
-  install(FILES $<TARGET_RUNTIME_DLLS:hailstone> DESTINATION .)
-elseif(TARGET SDL3-shared)
-  get_target_property(hailstone_sdl_imported SDL3-shared IMPORTED)
-  if(NOT hailstone_sdl_imported)
-    install(TARGETS SDL3-shared LIBRARY DESTINATION . NAMELINK_SKIP)
+if(ANDROID)
+  add_library(main SHARED ${HAILSTONE_CLIENT_SOURCES})
+  target_compile_options(main PRIVATE ${HAILSTONE_WARNINGS})
+  target_link_libraries(main PRIVATE hailstone_engine)
+  if(DEFINED HAILSTONE_ANDROID_SHADER_STAGE_DIR AND NOT HAILSTONE_ANDROID_SHADER_STAGE_DIR STREQUAL "")
+    add_custom_command(TARGET hailstone_shaders POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${HAILSTONE_ANDROID_SHADER_STAGE_DIR}"
+      COMMAND ${CMAKE_COMMAND} -E copy_directory "${HAILSTONE_SHADER_OUT}" "${HAILSTONE_ANDROID_SHADER_STAGE_DIR}")
   endif()
-endif()
+else()
+  add_executable(hailstone ${HAILSTONE_CLIENT_SOURCES} ${HAILSTONE_WIN_MANIFEST} ${HAILSTONE_WIN_CLIENT_RESOURCES})
+  target_compile_options(hailstone PRIVATE ${HAILSTONE_WARNINGS})
+  # Windows: a Release (or MinSizeRel) client is a GUI program, so no console window opens beside it; main() stays the
+  # entry point. Other builds keep the console for the log. Errors that stop a start are shown in a dialog either way
+  # (app/startup_error.h), and the log is in logs/hailstone.log.
+  if(MSVC)
+    target_link_options(hailstone PRIVATE $<$<CONFIG:Release,MinSizeRel>:/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup>)
+  endif()
+  if(HAILSTONE_CLANG_TIDY)
+    set_target_properties(hailstone PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+  endif()
+  target_link_libraries(hailstone PRIVATE hailstone_engine)
+  set_target_properties(hailstone PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${HAILSTONE_TREE_DIR}$<0:>)
+  hailstone_separate_symbols(hailstone)
+  # Shaders are looked up next to the executable.
+  add_custom_command(TARGET hailstone POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${HAILSTONE_SHADER_OUT} $<TARGET_FILE_DIR:hailstone>/shaders)
+  if(WIN32)
+    add_custom_command(TARGET hailstone POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hailstone> $<TARGET_FILE_DIR:hailstone>
+      COMMAND_EXPAND_LISTS)
+  endif()
+  # The Lua UI packs (ui/<name>) next to the executable, kept in step with the source (cmake/SyncUiPacks.cmake): a
+  # changed script is copied, a removed one deleted, the others left as they are (so the running client reloads only
+  # what changed); other packs there are left alone.
+  add_custom_command(TARGET hailstone POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/ui -DDST=$<TARGET_FILE_DIR:hailstone>/ui
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SyncUiPacks.cmake)
+  add_custom_command(TARGET hailstone POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/icons $<TARGET_FILE_DIR:hailstone>/icons
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/pictures $<TARGET_FILE_DIR:hailstone>/pictures
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/flora $<TARGET_FILE_DIR:hailstone>/flora
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/fonts $<TARGET_FILE_DIR:hailstone>/fonts
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md $<TARGET_FILE_DIR:hailstone>)
+  if(HAILSTONE_MOLTENVK_DYLIB)
+    add_custom_command(TARGET hailstone POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HAILSTONE_MOLTENVK_DYLIB} $<TARGET_FILE_DIR:hailstone>)
+  endif()
 
-if(TARGET SDL3-shared)
-  get_target_property(hailstone_sdl_imported SDL3-shared IMPORTED)
-  if(NOT hailstone_sdl_imported)
-    hailstone_separate_symbols_at_install(SDL3-shared .) # fetched, built with the client's flags: debug information too
+  # cmake --install build --prefix <dir> gives the same folder: <dir>/hailstone(.exe), shaders/, ui/, icons/, pictures/, CHANGELOG.md and the shared
+  # libraries the build made (SDL3 when it was fetched), found through an rpath of the binary's own folder. Only these
+  # shipped parts are installed; an update replaces them and leaves the player's data beside them alone. The example
+  # plugin is its own component (cmake --install build --component examples), and so are the server plugins when
+  # checked out (--component nms, --component projecttriune). A release ships neither: they are add-ons.
+  if(APPLE)
+    set_target_properties(hailstone PROPERTIES INSTALL_RPATH "@executable_path")
+  elseif(UNIX)
+    set_target_properties(hailstone PROPERTIES INSTALL_RPATH "$ORIGIN")
   endif()
+  install(TARGETS hailstone RUNTIME DESTINATION .)
+  install(DIRECTORY ${HAILSTONE_SHADER_OUT}/ DESTINATION shaders FILES_MATCHING PATTERN "*.spv")
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui/ DESTINATION ui)
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/icons/ DESTINATION icons)
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/pictures/ DESTINATION pictures)
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flora/ DESTINATION flora)
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/fonts/ DESTINATION fonts) # with their OFL licences (THIRD_PARTY.md)
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md DESTINATION .) # the login screen's What's new
+  # The licence (GPL-2.0-only, NOTICE.md) and the third-party notices travel with the binary.
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION . RENAME LICENSE.txt)
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.md ${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY.md DESTINATION .)
+  if(HAILSTONE_MOLTENVK_DYLIB)
+    # macOS: Vulkan itself, beside the binary (platform/paths.h bundled_vulkan_library), with its licence.
+    install(FILES ${HAILSTONE_MOLTENVK_DYLIB} DESTINATION .)
+    install(FILES ${HAILSTONE_MOLTENVK_LICENSE} RENAME MoltenVK-LICENSE.txt DESTINATION .)
+  endif()
+  if(WIN32)
+    install(FILES $<TARGET_RUNTIME_DLLS:hailstone> DESTINATION .)
+  elseif(TARGET SDL3-shared)
+    get_target_property(hailstone_sdl_imported SDL3-shared IMPORTED)
+    if(NOT hailstone_sdl_imported)
+      install(TARGETS SDL3-shared LIBRARY DESTINATION . NAMELINK_SKIP)
+    endif()
+  endif()
+
+  if(TARGET SDL3-shared)
+    get_target_property(hailstone_sdl_imported SDL3-shared IMPORTED)
+    if(NOT hailstone_sdl_imported)
+      hailstone_separate_symbols_at_install(SDL3-shared .) # fetched, built with the client's flags: debug information too
+    endif()
+  endif()
+  install(TARGETS MQ2Example LIBRARY DESTINATION plugins COMPONENT examples EXCLUDE_FROM_ALL) # a MODULE is a LIBRARY
+  install(TARGETS ExampleUpscaler LIBRARY DESTINATION upscalers/example COMPONENT examples EXCLUDE_FROM_ALL)
 endif()
-install(TARGETS MQ2Example LIBRARY DESTINATION plugins COMPONENT examples EXCLUDE_FROM_ALL) # a MODULE is a LIBRARY
-install(TARGETS ExampleUpscaler LIBRARY DESTINATION upscalers/example COMPONENT examples EXCLUDE_FROM_ALL)
 
 # The browser helper's messages and the address rules, built with the client's flags (exceptions on): the helper
 # (tools/hailstone-web, CEF's flags: no exceptions, no RTTI) links them from here.
@@ -1073,84 +1125,87 @@ if(HAILSTONE_BROWSER)
 endif()
 
 # Command-line tools.
-set(HAILSTONE_TOOLS pfsdump texdump texpack wlddump florascan chrdump netprobe playprobe eqgdump audiodump hailstone_check hailstone_sign world_geometry_probe)
-foreach(tool ${HAILSTONE_TOOLS})
-  add_executable(${tool} tools/${tool}.cpp ${HAILSTONE_WIN_MANIFEST})
-  target_compile_options(${tool} PRIVATE ${HAILSTONE_WARNINGS})
-  if(HAILSTONE_CLANG_TIDY)
-    set_target_properties(${tool} PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+set(HAILSTONE_TOOLS)
+if(NOT ANDROID)
+  set(HAILSTONE_TOOLS pfsdump texdump texpack wlddump florascan chrdump netprobe playprobe eqgdump audiodump hailstone_check hailstone_sign world_geometry_probe)
+  foreach(tool ${HAILSTONE_TOOLS})
+    add_executable(${tool} tools/${tool}.cpp ${HAILSTONE_WIN_MANIFEST})
+    target_compile_options(${tool} PRIVATE ${HAILSTONE_WARNINGS})
+    if(HAILSTONE_CLANG_TIDY)
+      set_target_properties(${tool} PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+    endif()
+    target_link_libraries(${tool} PRIVATE hailstone_engine)
+  endforeach()
+  # Local package preparation uses the same validation and transaction installer as Add-ons.
+  add_executable(hailstone_addon_install_local EXCLUDE_FROM_ALL tools/addon_install_local.cpp ${HAILSTONE_WIN_MANIFEST})
+  target_compile_options(hailstone_addon_install_local PRIVATE ${HAILSTONE_WARNINGS})
+  target_link_libraries(hailstone_addon_install_local PRIVATE hailstone_engine)
+  if(WIN32)
+    add_custom_command(TARGET hailstone_addon_install_local POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hailstone_addon_install_local> $<TARGET_FILE_DIR:hailstone_addon_install_local>
+      COMMAND_EXPAND_LISTS)
   endif()
-  target_link_libraries(${tool} PRIVATE hailstone_engine)
-endforeach()
-# Local package preparation uses the same validation and transaction installer as Add-ons.
-add_executable(hailstone_addon_install_local EXCLUDE_FROM_ALL tools/addon_install_local.cpp ${HAILSTONE_WIN_MANIFEST})
-target_compile_options(hailstone_addon_install_local PRIVATE ${HAILSTONE_WARNINGS})
-target_link_libraries(hailstone_addon_install_local PRIVATE hailstone_engine)
-if(WIN32)
-  add_custom_command(TARGET hailstone_addon_install_local POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hailstone_addon_install_local> $<TARGET_FILE_DIR:hailstone_addon_install_local>
-    COMMAND_EXPAND_LISTS)
-endif()
 
-# The shared GPU texture experiment's broker, its server transport and its probes (docs/graphics.md "Shared GPU
-# textures"): linked by the tools below and the tests, never by the client, which has only the importing side.
-add_library(hailstone_gpu_lab STATIC
-  tools/gpu_lab/gpu_cache_broker_core.cpp
-  tools/gpu_lab/gpu_cache_broker.cpp
-  tools/gpu_lab/gpu_share_capabilities.cpp
-  tools/gpu_lab/gpu_asset_view_probe.cpp
-  tools/gpu_lab/gpu_probe_scene.cpp
-  src/platform/gpu_ipc_server.cpp
-  src/platform/gpu_external_memory_export.cpp)
-target_include_directories(hailstone_gpu_lab PUBLIC tools)
-target_compile_options(hailstone_gpu_lab PRIVATE ${HAILSTONE_WARNINGS})
-target_link_libraries(hailstone_gpu_lab PUBLIC hailstone_engine)
-if(WIN32)
-  target_link_libraries(hailstone_gpu_lab PUBLIC bcrypt)
+  # The shared GPU texture experiment's broker, its server transport and its probes (docs/graphics.md "Shared GPU
+  # textures"): linked by the tools below and the tests, never by the client, which has only the importing side.
+  add_library(hailstone_gpu_lab STATIC
+    tools/gpu_lab/gpu_cache_broker_core.cpp
+    tools/gpu_lab/gpu_cache_broker.cpp
+    tools/gpu_lab/gpu_share_capabilities.cpp
+    tools/gpu_lab/gpu_asset_view_probe.cpp
+    tools/gpu_lab/gpu_probe_scene.cpp
+    src/platform/gpu_ipc_server.cpp
+    src/platform/gpu_external_memory_export.cpp)
+  target_include_directories(hailstone_gpu_lab PUBLIC tools)
+  target_compile_options(hailstone_gpu_lab PRIVATE ${HAILSTONE_WARNINGS})
+  target_link_libraries(hailstone_gpu_lab PUBLIC hailstone_engine)
+  if(WIN32)
+    target_link_libraries(hailstone_gpu_lab PUBLIC bcrypt)
+  endif()
+  if(HAILSTONE_CLANG_TIDY)
+    set_target_properties(hailstone_gpu_lab PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+  endif()
+  # Headless capability queries and same-device GPU alias/readback checks; no game assets required.
+  add_executable(hailstone_gpu_share_probe tools/gpu_share_probe.cpp ${HAILSTONE_WIN_MANIFEST})
+  target_compile_options(hailstone_gpu_share_probe PRIVATE ${HAILSTONE_WARNINGS})
+  if(HAILSTONE_CLANG_TIDY)
+    set_target_properties(hailstone_gpu_share_probe PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+  endif()
+  target_link_libraries(hailstone_gpu_share_probe PRIVATE hailstone_gpu_lab)
+  list(APPEND HAILSTONE_TOOLS hailstone_gpu_share_probe)
+  # Offscreen real-zone sharing experiment; the playable client keeps its own renderer.
+  hailstone_add_shaders(hailstone_gpu_asset_probe_shaders shaders/gpu_asset_probe.vert shaders/gpu_asset_probe.frag)
+  add_executable(hailstone_gpu_asset_probe tools/gpu_asset_probe.cpp ${HAILSTONE_WIN_MANIFEST})
+  target_compile_options(hailstone_gpu_asset_probe PRIVATE ${HAILSTONE_WARNINGS})
+  target_compile_definitions(hailstone_gpu_asset_probe PRIVATE HAILSTONE_GPU_ASSET_SHADER_DIR="${HAILSTONE_SHADER_OUT}")
+  if(HAILSTONE_CLANG_TIDY)
+    set_target_properties(hailstone_gpu_asset_probe PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+  endif()
+  target_link_libraries(hailstone_gpu_asset_probe PRIVATE hailstone_gpu_lab)
+  add_dependencies(hailstone_gpu_asset_probe hailstone_gpu_asset_probe_shaders)
+  list(APPEND HAILSTONE_TOOLS hailstone_gpu_asset_probe)
+  # The broker clients share textures through.
+  add_executable(hailstone_gpu_cache_broker tools/gpu_cache_broker.cpp ${HAILSTONE_WIN_MANIFEST})
+  target_compile_options(hailstone_gpu_cache_broker PRIVATE ${HAILSTONE_WARNINGS})
+  target_link_libraries(hailstone_gpu_cache_broker PRIVATE hailstone_gpu_lab)
+  if(HAILSTONE_CLANG_TIDY)
+    set_target_properties(hailstone_gpu_cache_broker PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
+  endif()
+  list(APPEND HAILSTONE_TOOLS hailstone_gpu_cache_broker)
+  # Texture packs built from the player's archives (src/texpack, docs/graphics.md "Built packs"): shared by texpack, the
+  # tests and Hailstone Texture Studio (projecthailstone/hailstone-texstudio, which builds against this tree). The models
+  # run behind texpack::Model; the studio's ncnn backend is in its own repository.
+  add_library(hailstone_texpack STATIC
+    src/texpack/texpack.cpp
+    src/texpack/upscale.cpp
+    src/texpack/pack_job.cpp
+    src/texpack/model_catalog.cpp
+    src/texpack/materials.cpp
+    src/texpack/trees.cpp)
+  target_compile_options(hailstone_texpack PRIVATE ${HAILSTONE_WARNINGS})
+  target_link_libraries(hailstone_texpack PUBLIC hailstone_engine PRIVATE hailstone_bc7enc)
+  target_link_libraries(texpack PRIVATE hailstone_texpack)
 endif()
-if(HAILSTONE_CLANG_TIDY)
-  set_target_properties(hailstone_gpu_lab PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
-endif()
-# Headless capability queries and same-device GPU alias/readback checks; no game assets required.
-add_executable(hailstone_gpu_share_probe tools/gpu_share_probe.cpp ${HAILSTONE_WIN_MANIFEST})
-target_compile_options(hailstone_gpu_share_probe PRIVATE ${HAILSTONE_WARNINGS})
-if(HAILSTONE_CLANG_TIDY)
-  set_target_properties(hailstone_gpu_share_probe PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
-endif()
-target_link_libraries(hailstone_gpu_share_probe PRIVATE hailstone_gpu_lab)
-list(APPEND HAILSTONE_TOOLS hailstone_gpu_share_probe)
-# Offscreen real-zone sharing experiment; the playable client keeps its own renderer.
-hailstone_add_shaders(hailstone_gpu_asset_probe_shaders shaders/gpu_asset_probe.vert shaders/gpu_asset_probe.frag)
-add_executable(hailstone_gpu_asset_probe tools/gpu_asset_probe.cpp ${HAILSTONE_WIN_MANIFEST})
-target_compile_options(hailstone_gpu_asset_probe PRIVATE ${HAILSTONE_WARNINGS})
-target_compile_definitions(hailstone_gpu_asset_probe PRIVATE HAILSTONE_GPU_ASSET_SHADER_DIR="${HAILSTONE_SHADER_OUT}")
-if(HAILSTONE_CLANG_TIDY)
-  set_target_properties(hailstone_gpu_asset_probe PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
-endif()
-target_link_libraries(hailstone_gpu_asset_probe PRIVATE hailstone_gpu_lab)
-add_dependencies(hailstone_gpu_asset_probe hailstone_gpu_asset_probe_shaders)
-list(APPEND HAILSTONE_TOOLS hailstone_gpu_asset_probe)
-# The broker clients share textures through.
-add_executable(hailstone_gpu_cache_broker tools/gpu_cache_broker.cpp ${HAILSTONE_WIN_MANIFEST})
-target_compile_options(hailstone_gpu_cache_broker PRIVATE ${HAILSTONE_WARNINGS})
-target_link_libraries(hailstone_gpu_cache_broker PRIVATE hailstone_gpu_lab)
-if(HAILSTONE_CLANG_TIDY)
-  set_target_properties(hailstone_gpu_cache_broker PROPERTIES CXX_CLANG_TIDY "${HAILSTONE_TIDY_COMMAND}")
-endif()
-list(APPEND HAILSTONE_TOOLS hailstone_gpu_cache_broker)
-# Texture packs built from the player's archives (src/texpack, docs/graphics.md "Built packs"): shared by texpack, the
-# tests and Hailstone Texture Studio (projecthailstone/hailstone-texstudio, which builds against this tree). The models
-# run behind texpack::Model; the studio's ncnn backend is in its own repository.
-add_library(hailstone_texpack STATIC
-  src/texpack/texpack.cpp
-  src/texpack/upscale.cpp
-  src/texpack/pack_job.cpp
-  src/texpack/model_catalog.cpp
-  src/texpack/materials.cpp
-  src/texpack/trees.cpp)
-target_compile_options(hailstone_texpack PRIVATE ${HAILSTONE_WARNINGS})
-target_link_libraries(hailstone_texpack PUBLIC hailstone_engine PRIVATE hailstone_bc7enc)
-target_link_libraries(texpack PRIVATE hailstone_texpack)
 
 if(HAILSTONE_BUILD_TESTS)
   enable_testing()

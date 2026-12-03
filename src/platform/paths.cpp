@@ -12,6 +12,9 @@
 #include <system_error>
 
 #include <SDL3/SDL_filesystem.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace hailstone::platform {
 
@@ -46,6 +49,21 @@ std::filesystem::path config_dir_named(const char* kApp) {
 
 std::filesystem::path install_dir() {
     static const std::filesystem::path dir = [] {
+#ifdef __ANDROID__
+        if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal && *internal) {
+            std::filesystem::path p(std::u8string(reinterpret_cast<const char8_t*>(internal)));
+            std::error_code ec;
+            std::filesystem::create_directories(p, ec);
+            return p;
+        }
+        if (char* pref = SDL_GetPrefPath("projecthailstone", "hailstone"); pref) {
+            std::filesystem::path p(std::u8string(reinterpret_cast<const char8_t*>(pref)));
+            SDL_free(pref);
+            std::error_code ec;
+            std::filesystem::create_directories(p, ec);
+            return p;
+        }
+#endif
         // SDL gives UTF-8, which a plain narrow path would read in the ANSI code page on Windows.
         if (const char* base = SDL_GetBasePath(); base && *base)
             return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(base)));
@@ -55,6 +73,17 @@ std::filesystem::path install_dir() {
     }();
     return dir;
 }
+
+#ifdef __ANDROID__
+std::vector<std::filesystem::path> android_rof2_candidates() {
+    std::vector<std::filesystem::path> out;
+    if (const char* ext = SDL_GetAndroidExternalStoragePath(); ext && *ext) {
+        out.push_back(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(ext))) / "EverQuest_RoF2");
+    }
+    out.emplace_back("/sdcard/Download/EverQuest_RoF2");
+    return out;
+}
+#endif
 
 bool is_writable_dir(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
@@ -133,6 +162,10 @@ std::string given_data_dir_problem(const std::filesystem::path& dir) {
 }
 
 DataDirChoice choose_data_dir(const std::filesystem::path& install, const std::filesystem::path& bundle_data) {
+#ifdef __ANDROID__
+    (void)bundle_data;
+    return {install, "Android internal storage", {}};
+#else
     // Inside a macOS app bundle (Hailstone.app/Contents/Resources/): replacing the app, its normal update, would
     // delete the data, and writing there breaks the bundle's signature.
     const std::string where = utf8_lower(install);
@@ -156,6 +189,7 @@ DataDirChoice choose_data_dir(const std::filesystem::path& install, const std::f
                                          folder + ". Move the Hailstone folder somewhere you can write to, for "
                                          "example your Documents or Games folder, and start it again."};
     return {install, "portable", {}};
+#endif
 }
 
 std::string data_dir_reason() {

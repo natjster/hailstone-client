@@ -85,6 +85,12 @@ std::optional<ReadOnlyDirectory> ReadOnlyDirectory::open(const std::filesystem::
 #ifdef _WIN32
     const DWORD share = FILE_SHARE_READ | (sharing == Sharing::Writes ? FILE_SHARE_WRITE : 0);
     auto handle = std::make_shared<Handle>(absolute.root_path(), nullptr, share);
+#elif defined(__ANDROID__)
+    // Android restricts read/list access on /data and /data/user/0 (drwx--x--x), so walking from / fails with EACCES.
+    (void)sharing;
+    auto handle = std::make_shared<Handle>(::open(absolute.c_str(), kDirectoryFlags));
+    if (!handle->valid()) return std::nullopt;
+    return ReadOnlyDirectory(std::move(handle));
 #else
     (void)sharing;
     auto handle = std::make_shared<Handle>(::open(absolute.root_path().c_str(), kDirectoryFlags));

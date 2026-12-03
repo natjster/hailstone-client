@@ -15,6 +15,9 @@
 #include "core/asset_folder_choice.h"
 #include "core/log.h"
 #include "platform/open_folder_dialog.h"
+#ifdef __ANDROID__
+#include "platform/paths.h"
+#endif
 #include "platform/window.h"
 #include "render/vk_context.h"
 #include "ui/imgui_layer.h"
@@ -157,7 +160,24 @@ AssetPickerAction asset_picker_screen(AssetPickerView& view, bool dialog_open) {
     ImGui::BeginDisabled(dialog_open);
     if (ImGui::Button(browse)) action = AssetPickerAction::Browse;
     ImGui::EndDisabled();
-    if (!view.error.empty()) ImGui::TextColored(kErrorColor, "The folder dialog failed: %s", view.error.c_str());
+    if (!view.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+        ImGui::TextWrapped("The folder dialog failed: %s", view.error.c_str());
+        ImGui::PopStyleColor();
+    }
+
+#ifdef __ANDROID__
+    if (const auto candidates = platform::android_rof2_candidates(); !candidates.empty()) {
+        ImGui::Spacing();
+        ImGui::SeparatorText("Android storage paths");
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const std::string p = candidates[i].string();
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::Selectable(p.c_str(), same_folder(p, view.folder))) set_picker_folder(view, p);
+            ImGui::PopID();
+        }
+    }
+#endif
 
     // What the check found.
     if (view.check) {

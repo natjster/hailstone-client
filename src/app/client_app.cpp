@@ -13,6 +13,10 @@
 #include "game/visual_surface_patch.h"
 #include "game/zone_exits.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace hailstone::app {
 
 namespace client_internal {
@@ -43,6 +47,9 @@ int ClientApp::run() {
         workers_ = std::make_unique<core::WorkerPool>(count);
         core::set_workers(workers_.get());
         log::info("worker threads: {}", count);
+#ifdef __ANDROID__
+        window_.set_android_perf_threads(workers_->thread_ids());
+#endif
         // The scene's draws recorded on them (render/scene_recorder.h): display.parallel_record, 0 for inline.
         parallel_record_ = config_.get_bool("display.parallel_record", true);
         particle_offscreen_hold_ = config_.get_bool("display.particle_offscreen_hold", true);
@@ -76,6 +83,9 @@ int ClientApp::run() {
             platform::precise_sleep_until(frame_deadline);
         }
         perf_ui_.mark(FramePhase::Sleep);
+#ifdef __ANDROID__
+        const auto android_work_start = Clock::now();
+#endif
         if (!opts_.screenshot.empty() && opts_.frames && frame == opts_.frames - 1) vk_.request_screenshot(opts_.screenshot);
         screenshot_this_frame_ = false;
         if (window_.input().key_pressed[0xb7] && print_screen_takes_screenshot()) take_screenshot();
@@ -103,7 +113,11 @@ int ClientApp::run() {
         double t = std::chrono::duration<double>(now - start).count();
         if (!bench_left_at && bench.add(screen_ == Screen::InGame && player_ready_ && !zone_settling(), t, frame_ms)) {
             const std::string zone = conn_ ? conn_->world().zone_short_name : std::string();
-            log::info("{}", bench_line(zone, bench_stats(bench.times()), bench_memory(vk_)));
+            const std::string line = bench_line(zone, bench_stats(bench.times()), bench_memory(vk_));
+            log::info("{}", line);
+#ifdef __ANDROID__
+            __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "%s", line.c_str());
+#endif
             log_memory("bench", true);
             bench_left_at = t;
             window_close_request();
@@ -337,6 +351,7 @@ int ClientApp::run() {
             }
             perf.camera = camera_.position;
             perf.display = glm::vec2(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+            perf_ui_.update_telemetry(perf);
             if (ui_.visible()) perf_ui_.draw(perf);
             lap.mark("perf window");
         }
@@ -455,8 +470,14 @@ int ClientApp::run() {
             if (slot.view) slot.view->prepare(dt);
         // A frame not drawn (the background frame rate, or a minimised window) runs as one the GPU had no image for.
         const bool screenshot_frame = !opts_.screenshot.empty() && opts_.frames && frame == opts_.frames - 1;
-        vk_.set_gpu_timing(perf_ui_.open()); // the performance window's GPU passes
+        vk_.set_gpu_timing(perf_ui_.want_gpu_timing()); // the performance window's or telemetry's GPU passes
+#ifdef __ANDROID__
+        const auto android_wait_start = Clock::now();
+#endif
         auto f = pace.draw || screenshot_frame ? vk_.begin_frame_commands() : std::nullopt;
+#ifdef __ANDROID__
+        const auto android_wait_end = Clock::now();
+#endif
         perf_ui_.mark(FramePhase::Wait);
         if (f) last_drawn = now;
         if (!f) {
@@ -1104,6 +1125,17 @@ int ClientApp::run() {
         ui_.render(*f);
         lap.mark("ImGui render");
         perf_ui_.mark(FramePhase::Record);
+#ifdef __ANDROID__
+        {
+            const auto android_work_end = Clock::now();
+            const auto active_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(android_wait_start - android_work_start).count() +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(android_work_end - android_wait_end).count();
+            const float target_hz = pace.cap > 0 ? static_cast<float>(pace.cap)
+                                                 : (window_.refresh_rate() > 0.0f ? window_.refresh_rate() : 60.0f);
+            window_.report_android_frame_work(active_ns, target_hz);
+        }
+#endif
         try {
             const auto outcome = vk_.end_frame(*f);
             if (in_game && automation_) automation_->world_finish(outcome.submitted, outcome.presented);

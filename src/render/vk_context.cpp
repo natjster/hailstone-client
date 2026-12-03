@@ -26,6 +26,10 @@
 #include "render/vk_util.h"
 #include "assets/texture.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace hailstone::render {
 
 namespace {
@@ -336,6 +340,9 @@ VkContext::VkContext(platform::Window& window, bool validation, std::unique_ptr<
     create_swapchain();
     create_frames();
     create_shadow_resources();
+#ifdef __ANDROID__
+    window_.set_lifecycle_callbacks([this] { suspend_surface(); }, {});
+#endif
 }
 
 void VkContext::run_provider(VkCommandBuffer cmd, const FrameInfo& frame, const Image& depth, bool keep,
@@ -423,6 +430,9 @@ void VkContext::drop_provider(std::string_view why) {
 }
 
 VkContext::~VkContext() {
+#ifdef __ANDROID__
+    window_.set_lifecycle_callbacks({}, {});
+#endif
     if (device_) vkDeviceWaitIdle(device_);
     // Every upload is done and every retired object can go (before the allocator does).
     uploads_.all_done([this](const Upload& u) { recycle_upload(u); });
@@ -674,6 +684,17 @@ void VkContext::pick_physical_device() {
                 gpu_profile_.device_local_bytes = std::max<std::uint64_t>(gpu_profile_.device_local_bytes,
                                                                           memory.memoryHeaps[i].size);
     }
+#ifdef __ANDROID__
+    gpu_description_ = std::format("{} ({}, {}), Vulkan {}.{}.{}", static_cast<const char*>(props.deviceName),
+                                   static_cast<const char*>(driver.driverName),
+                                   static_cast<const char*>(driver.driverInfo),
+                                   VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                                   VK_API_VERSION_PATCH(props.apiVersion));
+    log::info("GPU: {} (Vulkan {}.{}.{}), BC textures: {}, textures per array: {}{}", gpu_name_,
+              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+              VK_API_VERSION_PATCH(props.apiVersion), caps_.bc_textures ? "yes" : "no", caps_.max_sampled_images,
+              caps_.update_after_bind ? " (update after bind)" : "");
+#else
     gpu_description_ = std::format("{} ({}, {}), Vulkan {}.{}.{}", props.deviceName, driver.driverName, driver.driverInfo,
                                    VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                                    VK_API_VERSION_PATCH(props.apiVersion));
@@ -681,6 +702,7 @@ void VkContext::pick_physical_device() {
               VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
               VK_API_VERSION_PATCH(props.apiVersion), caps_.bc_textures ? "yes" : "no", caps_.max_sampled_images,
               caps_.update_after_bind ? " (update after bind)" : "");
+#endif
 }
 
 void VkContext::create_device() {
@@ -715,6 +737,9 @@ void VkContext::create_device() {
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.shaderDemoteToHelperInvocation = VK_TRUE; // required in 1.3; glslc emits it for discard
+#ifdef __ANDROID__
+    f13.maintenance4 = VK_TRUE; // required in 1.3; NDK glslc emits OpExecutionMode LocalSizeId in compute shaders
+#endif
     VkPhysicalDeviceVulkan12Features& f12 = features.f12;
     f12.runtimeDescriptorArray = VK_TRUE;
     f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE; // nonuniformEXT in zone.frag and particle.frag
@@ -840,27 +865,44 @@ void VkContext::create_pipeline_cache() {
     std::memcpy(cache_device_.uuid.data(), props.pipelineCacheUUID, cache_device_.uuid.size());
     pipeline_cache_path_ = platform::pipeline_cache_file();
     std::vector<std::byte> data = load_pipeline_cache(pipeline_cache_path_, cache_device_);
+    pipeline_cache_saved_size_ = data.size();
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = data.size();
     info.pInitialData = data.empty() ? nullptr : data.data();
     if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS && !data.empty()) {
         log::warn("pipeline cache {}: the driver refused it; starting empty", pipeline_cache_path_.string());
+        pipeline_cache_saved_size_ = 0;
         info.initialDataSize = 0;
         info.pInitialData = nullptr;
         if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS) pipeline_cache_ = VK_NULL_HANDLE;
     }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "pipeline_cache: loaded %zu bytes from %s",
+                        pipeline_cache_saved_size_, pipeline_cache_path_.string().c_str());
+#endif
 }
 
-void VkContext::save_pipeline_cache_file() {
+void VkContext::flush_pipeline_cache() {
     if (!pipeline_cache_) return;
     std::size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || size == 0) return;
+    if (size == pipeline_cache_saved_size_) return;
     std::vector<std::byte> data(size);
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return;
     data.resize(size);
-    if (!save_pipeline_cache(pipeline_cache_path_, data, cache_device_))
+    if (save_pipeline_cache(pipeline_cache_path_, data, cache_device_)) {
+        pipeline_cache_saved_size_ = size;
+        log::info("pipeline cache {}: saved {} bytes", pipeline_cache_path_.string(), size);
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "pipeline_cache: saved %zu bytes to %s",
+                            size, pipeline_cache_path_.string().c_str());
+#endif
+    } else {
         log::warn("could not write the pipeline cache {}", pipeline_cache_path_.string());
+    }
 }
+
+void VkContext::save_pipeline_cache_file() { flush_pipeline_cache(); }
 
 void VkContext::create_swapchain(VkSwapchainKHR old, const VkSurfaceCapabilitiesKHR* known_caps) {
     VkSurfaceCapabilitiesKHR caps;
@@ -923,15 +965,46 @@ void VkContext::create_swapchain(VkSwapchainKHR old, const VkSurfaceCapabilities
         log::warn("swapchain: format {} is not 8-bit RGBA or BGRA; screenshots are off", static_cast<int>(chosen.format));
     }
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#ifdef __ANDROID__
+    // Keep identity pre-transform so landscape UI and 3D rendering match logical window coordinates without
+    // manual pre-rotation; SurfaceFlinger handles display rotation and VK_SUBOPTIMAL_KHR churn is suppressed.
+    info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                            : caps.currentTransform;
+    if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    else
+        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+#else
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+#endif
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR; // always available
+#ifdef __ANDROID__
+    std::string android_present_modes;
+#endif
     {
         std::uint32_t n = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(physical_, surface_, &n, nullptr);
         std::vector<VkPresentModeKHR> modes(n);
         vkGetPhysicalDeviceSurfacePresentModesKHR(physical_, surface_, &n, modes.data());
         auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
+#ifdef __ANDROID__
+        for (VkPresentModeKHR m : modes) {
+            if (!android_present_modes.empty()) android_present_modes += ",";
+            switch (m) {
+            case VK_PRESENT_MODE_IMMEDIATE_KHR: android_present_modes += "IMMEDIATE"; break;
+            case VK_PRESENT_MODE_MAILBOX_KHR: android_present_modes += "MAILBOX"; break;
+            case VK_PRESENT_MODE_FIFO_KHR: android_present_modes += "FIFO"; break;
+            case VK_PRESENT_MODE_FIFO_RELAXED_KHR: android_present_modes += "FIFO_RELAXED"; break;
+            case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR: android_present_modes += "SHARED_DEMAND"; break;
+            case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: android_present_modes += "SHARED_CONT"; break;
+            default: android_present_modes += std::to_string(static_cast<int>(m)); break;
+            }
+        }
+#endif
         // Frame generation keeps FIFO whatever the vsync setting: it paces the generated frame and the real one a
         // refresh apart.
         if (scene_options_.frame_gen) {
@@ -966,6 +1039,15 @@ void VkContext::create_swapchain(VkSwapchainKHR old, const VkSurfaceCapabilities
     }
 
     create_scene_targets();
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "HailstonePerf",
+                        "swapchain: %ux%u scene=%ux%u images=%u(min=%u,req=%u) mode=%s avail=[%s] preTx=0x%x curTx=0x%x msaa=%u ts=%d",
+                        extent_.width, extent_.height, scene_extent_.width, scene_extent_.height,
+                        static_cast<unsigned>(images_.size()), caps.minImageCount, image_count, present_mode_,
+                        android_present_modes.c_str(), static_cast<unsigned>(info.preTransform),
+                        static_cast<unsigned>(caps.currentTransform), static_cast<unsigned>(scene_samples_),
+                        timestamp_capable() ? 1 : 0);
+#endif
 }
 
 VkContext::Image VkContext::create_target(VkFormat format, VkImageUsageFlags usage, VkSampleCountFlagBits samples,
@@ -1545,12 +1627,89 @@ void VkContext::destroy_swapchain() {
     swapchain_ = VK_NULL_HANDLE;
 }
 
+#ifdef __ANDROID__
+void VkContext::finish_android_frame() {
+    {
+        std::lock_guard lock(lifecycle_mutex_);
+        frame_in_progress_ = false;
+    }
+    lifecycle_cv_.notify_all();
+}
+
+void VkContext::suspend_surface() {
+    std::unique_lock lock(lifecycle_mutex_);
+    lifecycle_cv_.wait(lock, [this] { return !frame_in_progress_; });
+    if (surface_suspended_ && !surface_) return;
+    log::info("vulkan: suspending swapchain and surface for Android background");
+    wait_idle();
+    flush_pipeline_cache();
+    // Flush any deferred old swapchain/semaphores before destroying the VkSurfaceKHR they belong to.
+    retired_.flush();
+    destroy_swapchain();
+    if (surface_) {
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+    }
+    surface_suspended_ = true;
+    surface_lost_ = false;
+    resize_pending_ = false;
+}
+
+bool VkContext::resume_surface() {
+    std::uint32_t w = 0, h = 0;
+    window_.framebuffer_size(w, h);
+    if (w == 0 || h == 0) return false;
+    if (surface_) {
+        wait_idle();
+        retired_.flush();
+        destroy_swapchain();
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+    }
+    try {
+        surface_ = window_.create_surface(instance_);
+        VkSurfaceCapabilitiesKHR caps{};
+        VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
+        if (r != VK_SUCCESS || surface_extent_empty(Extent{caps.currentExtent.width, caps.currentExtent.height})) {
+            vkDestroySurfaceKHR(instance_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+            return false;
+        }
+        create_swapchain(VK_NULL_HANDLE, &caps);
+    } catch (const std::exception& e) {
+        log::warn("vulkan: resume_surface deferred ({})", e.what());
+        destroy_swapchain();
+        if (surface_) {
+            vkDestroySurfaceKHR(instance_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+        }
+        return false;
+    }
+    surface_suspended_ = false;
+    surface_lost_ = false;
+    resize_pending_ = false;
+    log::info("vulkan: resumed swapchain {}x{}", extent_.width, extent_.height);
+    return true;
+}
+#endif
+
 bool VkContext::recreate_swapchain() {
     // Asked before anything is let go: a surface minimised since the window's state was last read (Windows: 0x0)
     // cannot have a swapchain, and a throw from vkCreateSwapchainKHR would leave none and no scene targets. The
     // frame is skipped and resize_pending_ stays set, so the next frame asks again.
+#ifdef __ANDROID__
+    if (surface_lost_ || !surface_) return resume_surface();
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult cap_res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
+    if (cap_res == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;
+        return resume_surface();
+    }
+    vk_check(cap_res, "surface capabilities");
+#else
     VkSurfaceCapabilitiesKHR caps;
     vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps), "surface capabilities");
+#endif
     if (surface_extent_empty(Extent{caps.currentExtent.width, caps.currentExtent.height})) return false;
     wait_idle();
     destroy_scene_targets();
@@ -1768,6 +1927,27 @@ std::optional<FrameInfo> VkContext::begin_frame_commands() {
         if (gpu_shared_cache_->needs_localize()) localize_shared_textures();
     }
     if (window_.minimized()) return std::nullopt;
+#ifdef __ANDROID__
+    {
+        std::unique_lock lock(lifecycle_mutex_);
+        if (window_.backgrounded()) return std::nullopt;
+        if (surface_suspended_ || !surface_) {
+            window_.take_foreground_pending();
+            if (!resume_surface()) return std::nullopt;
+        } else if (window_.take_foreground_pending()) {
+            surface_lost_ = true;
+            resize_pending_ = true;
+        }
+        frame_in_progress_ = true;
+    }
+    struct AndroidFrameGuard {
+        VkContext& ctx;
+        bool active = true;
+        ~AndroidFrameGuard() {
+            if (active) ctx.finish_android_frame();
+        }
+    } android_frame_guard{*this};
+#endif
 
     std::uint32_t w = 0, h = 0;
     window_.framebuffer_size(w, h);
@@ -1803,6 +1983,20 @@ std::optional<FrameInfo> VkContext::begin_frame_commands() {
     collect_retired();
 
     std::uint32_t image_index = 0;
+#ifdef __ANDROID__
+    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 100'000'000ULL, f.image_available, VK_NULL_HANDLE, &image_index);
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) return std::nullopt;
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;
+        resize_pending_ = true;
+        return std::nullopt;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        resize_pending_ = true;
+        return std::nullopt;
+    }
+    if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
+#else
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, f.image_available, VK_NULL_HANDLE, &image_index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         resize_pending_ = true;
@@ -1812,6 +2006,7 @@ std::optional<FrameInfo> VkContext::begin_frame_commands() {
     // the generated frame's acquire already do (a platform may report it here and present VK_SUCCESS).
     if (r == VK_SUBOPTIMAL_KHR) resize_pending_ = true;
     else vk_check(r, "vkAcquireNextImageKHR");
+#endif
 
     vk_check(vkResetFences(device_, 1, &f.in_flight), "vkResetFences");
     vk_check(vkResetCommandBuffer(f.cmd, 0), "vkResetCommandBuffer");
@@ -1849,6 +2044,9 @@ std::optional<FrameInfo> VkContext::begin_frame_commands() {
     }
     jitter_ndc_ = jitter_ndc(jitter_px_, scene_extent_.width, scene_extent_.height);
     temporal_view_.reset();
+#ifdef __ANDROID__
+    android_frame_guard.active = false; // end_frame() releases frame_in_progress_
+#endif
     return FrameInfo{f.cmd, scene_extent_, scene_area_.offset, image_index, frame_index_};
 }
 
@@ -2680,7 +2878,9 @@ std::optional<std::uint32_t> VkContext::finish_frame_gen(const FrameInfo& frame,
         fg_stats_.pacing_wait_ms =
             std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - wait_from).count();
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+#ifndef __ANDROID__
             if (r == VK_SUBOPTIMAL_KHR) resize_pending_ = true;
+#endif
             if (ready) {
                 frame_gen_->record_motion(cmd, kFrameGenTime);
                 FrameGen::SynthPush push;
@@ -2724,6 +2924,12 @@ std::optional<std::uint32_t> VkContext::finish_frame_gen(const FrameInfo& frame,
 }
 
 FrameOutcome VkContext::end_frame(const FrameInfo& frame) {
+#ifdef __ANDROID__
+    struct AndroidFrameEndGuard {
+        VkContext& ctx;
+        ~AndroidFrameEndGuard() { ctx.finish_android_frame(); }
+    } android_frame_end_guard{*this};
+#endif
     Frame& f = frames_[frame.frame_slot];
     VkImage image = images_[frame.image_index];
     begin_overlay(frame);
@@ -2938,10 +3144,21 @@ FrameOutcome VkContext::end_frame(const FrameInfo& frame) {
         first.pSwapchains = &swapchain_;
         first.pImageIndices = &*generated;
         const VkResult gr = vkQueuePresentKHR(queue_, &first);
+#ifdef __ANDROID__
+        if (gr == VK_ERROR_SURFACE_LOST_KHR) {
+            surface_lost_ = true;
+            resize_pending_ = true;
+        } else if (gr == VK_ERROR_OUT_OF_DATE_KHR) {
+            resize_pending_ = true;
+        } else if (gr != VK_SUBOPTIMAL_KHR) {
+            vk_check(gr, "vkQueuePresentKHR (generated frame)");
+        }
+#else
         if (gr == VK_ERROR_OUT_OF_DATE_KHR || gr == VK_SUBOPTIMAL_KHR)
             resize_pending_ = true;
         else
             vk_check(gr, "vkQueuePresentKHR (generated frame)");
+#endif
     }
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
@@ -2950,10 +3167,21 @@ FrameOutcome VkContext::end_frame(const FrameInfo& frame) {
     present.pSwapchains = &swapchain_;
     present.pImageIndices = &frame.image_index;
     VkResult r = vkQueuePresentKHR(queue_, &present);
+#ifdef __ANDROID__
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;
+        resize_pending_ = true;
+    } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        resize_pending_ = true;
+    } else if (r != VK_SUBOPTIMAL_KHR) {
+        vk_check(r, "vkQueuePresentKHR");
+    }
+#else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
         resize_pending_ = true;
     else
         vk_check(r, "vkQueuePresentKHR");
+#endif
 
     if (gpu_benchmark_ && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
         const auto at = std::chrono::steady_clock::now();

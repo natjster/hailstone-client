@@ -106,4 +106,9 @@ std::filesystem::path new_screenshot_path(const std::filesystem::path& dir, std:
 // The cached Vulkan pipelines (render/pipeline_cache.h): cache/pipelines.bin.
 std::filesystem::path pipeline_cache_file();
 
+#ifdef __ANDROID__
+// Candidate EverQuest RoF2 folders on Android (app-specific external storage first, then shared Downloads).
+std::vector<std::filesystem::path> android_rof2_candidates();
+#endif
+
 } // namespace hailstone::platform

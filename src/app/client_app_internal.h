@@ -398,12 +398,12 @@ public:
         const ui::UiPack* selected = ui::find_ui_pack(ui_packs_, login_view_.ui);
         ui_selected_ = selected ? selected->id : std::string();
         const ui::UiPack* pack = ui_pack_for_screen(selected);
-        ui_name_ = pack ? pack->id : "modern";
+        ui_name_ = pack ? pack->id : ui::kDefaultUiPack;
         ui_host_.trusted_ui = !pack || ui::trusted_ui_pack(*pack);
         ui_selection_context_ = ui::selected_profile_id(login_view_) + '\n' +
-            (login_view_.ui.empty() ? config_.get_string("ui.name", "modern") : login_view_.ui);
+            (login_view_.ui.empty() ? config_.get_string("ui.name", ui::kDefaultUiPack) : login_view_.ui);
         if (pack) loaded_ui_pack_ = *pack;
-        lua_ui_ = std::make_unique<ui::lua::LuaUi>(pack ? pack->dir : platform::ui_packs_dir() / "modern",
+        lua_ui_ = std::make_unique<ui::lua::LuaUi>(pack ? pack->dir : platform::ui_packs_dir() / ui::kDefaultUiPack,
                                                    platform::ui_settings_file(ui_name_),
                                                    pack ? pack->base_dirs : std::vector<std::filesystem::path>{},
                                                    ui_data_roots(pack));
@@ -503,7 +503,12 @@ public:
         aenv.install_dir = platform::install_dir();
         aenv.data_dir = platform::data_dir();
         aenv.config = &config_;
+#ifdef __ANDROID__
+        // External dynamic plugins and HSMono are deferred to v2 on Android.
+        aenv.autoload = "";
+#else
         aenv.autoload = config_.get("plugins.autoload").value_or("*");
+#endif
         aenv.script_autoload = config_.get("scripts.autoload").value_or("");
         aenv.connection = [this] { return conn_.get(); };
         aenv.server_name = [this] { return char_view_.server_name; };
@@ -692,6 +697,7 @@ public:
         // The performance window (app/perf_ui.h): Ctrl+Shift+P, /perf, or ui.perf_window=1.
         perf_ui_.set_open(config_.get_bool("ui.perf_window", false));
         perf_ui_.set_log_hitches(config_.get_bool("ui.perf_log_hitches", false));
+        perf_ui_.set_periodic_log(config_.get_bool("display.perf_log", false));
         automation_->hooks().add_command(plugin::Hooks::kClient, "/perf", [this](std::string_view) { perf_ui_.toggle(); });
         automation_->hooks().add_command(plugin::Hooks::kClient, "/screenshot", [this](std::string_view) { take_screenshot(); });
         // /debug_animinfo: the target's (or your own) model, the clips its bone groups play and the bones left at rest

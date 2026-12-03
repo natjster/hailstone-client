@@ -1,7 +1,12 @@
 # The M2 models extension (docs/m2-models.md, cmake/Extensions.cmake): models in the M2 format, read from a folder of
 # MPQ archives the texture pack names (its m2/assets.txt). The look only, like the glTF model overrides; no model is
 # shipped. WMO models will be an extension of their own. -DHAILSTONE_M2=OFF builds without it.
-option(HAILSTONE_M2 "Build the M2 models extension (docs/m2-models.md)" ON)
+if(ANDROID)
+  set(HAILSTONE_M2_DEFAULT OFF)
+else()
+  set(HAILSTONE_M2_DEFAULT ON)
+endif()
+option(HAILSTONE_M2 "Build the M2 models extension (docs/m2-models.md)" ${HAILSTONE_M2_DEFAULT})
 if(HAILSTONE_M2)
   include(FetchContent)
   # bzip2 (bzip2 licence, BSD-style; THIRD_PARTY.md): MPQ sectors compressed with it (src/assets/mpq/mpq.cpp).
@@ -48,19 +53,21 @@ if(HAILSTONE_M2)
     target_compile_definitions(hailstone_tests PRIVATE HAILSTONE_HAS_M2=1)
   endif()
 
-  # mpqdump: lists, finds and extracts the files of an archive folder (docs/m2-models.md "Looking inside").
-  add_executable(mpqdump tools/mpqdump.cpp ${HAILSTONE_WIN_MANIFEST})
-  target_compile_options(mpqdump PRIVATE ${HAILSTONE_WARNINGS})
-  target_link_libraries(mpqdump PRIVATE hailstone_engine)
+  if(NOT ANDROID)
+    # mpqdump: lists, finds and extracts the files of an archive folder (docs/m2-models.md "Looking inside").
+    add_executable(mpqdump tools/mpqdump.cpp ${HAILSTONE_WIN_MANIFEST})
+    target_compile_options(mpqdump PRIVATE ${HAILSTONE_WARNINGS})
+    target_link_libraries(mpqdump PRIVATE hailstone_engine)
 
-  # m2items: writes item_visuals.txt from an archive folder's item tables (docs/m2-models.md "Item models").
-  add_executable(m2items tools/m2items.cpp ${HAILSTONE_WIN_MANIFEST})
-  target_compile_options(m2items PRIVATE ${HAILSTONE_WARNINGS})
-  target_link_libraries(m2items PRIVATE hailstone_engine)
+    # m2items: writes item_visuals.txt from an archive folder's item tables (docs/m2-models.md "Item models").
+    add_executable(m2items tools/m2items.cpp ${HAILSTONE_WIN_MANIFEST})
+    target_compile_options(m2items PRIVATE ${HAILSTONE_WARNINGS})
+    target_link_libraries(m2items PRIVATE hailstone_engine)
 
-  # m2spells: writes spell_visuals.txt from an archive folder's spell tables, and finds spells by name
-  # (docs/m2-models.md "Spell effects").
-  add_executable(m2spells tools/m2spells.cpp ${HAILSTONE_WIN_MANIFEST})
-  target_compile_options(m2spells PRIVATE ${HAILSTONE_WARNINGS})
-  target_link_libraries(m2spells PRIVATE hailstone_engine)
+    # m2spells: writes spell_visuals.txt from an archive folder's spell tables, and finds spells by name
+    # (docs/m2-models.md "Spell effects").
+    add_executable(m2spells tools/m2spells.cpp ${HAILSTONE_WIN_MANIFEST})
+    target_compile_options(m2spells PRIVATE ${HAILSTONE_WARNINGS})
+    target_link_libraries(m2spells PRIVATE hailstone_engine)
+  endif()
 endif()

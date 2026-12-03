@@ -14,6 +14,13 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#elif defined(__ANDROID__)
+#include "platform/android_jni.h"
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #else
 #include <SDL3/SDL_loadso.h>
 #include <mutex>
@@ -315,6 +322,243 @@ HttpGetResult http_get(const std::string& url, const HttpGetOptions& options,
             return done(r);
         }
     }
+    if (total && received != total) {
+        r.error = "the answer ended early";
+        return done(r);
+    }
+    r.ok = true;
+    return done(r);
+}
+
+#elif defined(__ANDROID__)
+
+namespace {
+
+class AndroidCancelWatcher {
+public:
+    AndroidCancelWatcher(jobject session_global, const std::function<bool()>& cancelled)
+        : session_(session_global), cancelled_(cancelled) {
+        if (!session_ || !cancelled_) return;
+        thread_ = std::thread([this] {
+            std::unique_lock lock(mutex_);
+            while (!finished_) {
+                if (cancelled_()) {
+                    triggered_ = true;
+                    lock.unlock();
+                    if (android_jni::ScopedJniEnv jni; jni) {
+                        JNIEnv* env = jni.get();
+                        const auto& hc = android_jni::http_classes();
+                        env->CallVoidMethod(session_, hc.session_cancel);
+                        (void)android_jni::take_java_exception(env);
+                    }
+                    return;
+                }
+                cv_.wait_for(lock, std::chrono::milliseconds(100));
+            }
+        });
+    }
+    AndroidCancelWatcher(const AndroidCancelWatcher&) = delete;
+    AndroidCancelWatcher& operator=(const AndroidCancelWatcher&) = delete;
+    ~AndroidCancelWatcher() { finish(); }
+
+    bool finish() {
+        if (thread_.joinable()) {
+            {
+                std::lock_guard lock(mutex_);
+                finished_ = true;
+            }
+            cv_.notify_all();
+            thread_.join();
+        }
+        return triggered_;
+    }
+
+private:
+    jobject session_ = nullptr;
+    const std::function<bool()>& cancelled_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool finished_ = false;
+    bool triggered_ = false;
+    std::thread thread_;
+};
+
+} // namespace
+
+bool http_available(std::string* why) {
+    if (android_jni::http_ready()) {
+        if (why) why->clear();
+        return true;
+    }
+    if (why) *why = "Android HTTPS helper class could not be loaded via JNI";
+    return false;
+}
+
+HttpGetResult http_get(const std::string& url, const HttpGetOptions& options,
+                       const std::function<bool(std::span<const std::byte>)>& sink,
+                       const std::function<bool(std::uint64_t, std::uint64_t)>& progress) {
+    HttpGetResult r;
+    const std::string_view scheme = scheme_of(url);
+    if (scheme.empty()) {
+        r.error = "not an http or https address";
+        return r;
+    }
+    if (!android_jni::http_ready()) {
+        r.error = "Android HTTPS helper class could not be loaded via JNI";
+        return r;
+    }
+    if (options.cancelled && options.cancelled()) {
+        r.error = "cancelled";
+        return r;
+    }
+
+    android_jni::ScopedJniEnv jni;
+    if (!jni) {
+        r.error = "could not attach thread to Android JVM";
+        return r;
+    }
+    JNIEnv* env = jni.get();
+    android_jni::ScopedLocalFrame frame(env, 32);
+    if (!frame.ok()) {
+        r.error = "JNI local reference frame unavailable";
+        return r;
+    }
+
+    const auto& hc = android_jni::http_classes();
+    jobject session_local = env->NewObject(hc.session_cls, hc.session_ctor);
+    if (!session_local) {
+        r.error = android_jni::take_java_exception(env);
+        if (r.error.empty()) r.error = "could not create AndroidHttp.Session";
+        return r;
+    }
+    jobject session_global = env->NewGlobalRef(session_local);
+    env->DeleteLocalRef(session_local);
+    if (!session_global) {
+        r.error = "could not retain AndroidHttp.Session";
+        return r;
+    }
+
+    auto read_session_error = [&]() -> std::string {
+        if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) return ex;
+        auto jerr = static_cast<jstring>(env->CallObjectMethod(session_global, hc.session_error));
+        if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) return ex;
+        std::string text = android_jni::jstring_to_utf8(env, jerr);
+        if (jerr) env->DeleteLocalRef(jerr);
+        return text;
+    };
+
+    struct GlobalSessionGuard {
+        JNIEnv* env;
+        jobject ref;
+        jmethodID close_mid;
+        ~GlobalSessionGuard() {
+            if (ref && env) {
+                env->CallVoidMethod(ref, close_mid);
+                (void)android_jni::take_java_exception(env);
+                env->DeleteGlobalRef(ref);
+            }
+        }
+    } session_guard{env, session_global, hc.session_close};
+
+    AndroidCancelWatcher watcher(session_global, options.cancelled);
+    auto done = [&](HttpGetResult res) {
+        if (watcher.finish()) {
+            res.ok = false;
+            res.error = "cancelled";
+        }
+        return res;
+    };
+
+    const jint connect_ms = static_cast<jint>(std::max(1, options.connect_timeout_s) * 1000);
+    const jint read_ms = static_cast<jint>(std::max(1, options.stall_timeout_s) * 1000);
+    jstring jurl = android_jni::utf8_to_jstring(env, url);
+    jstring jagent = android_jni::utf8_to_jstring(env, options.user_agent);
+    const jboolean opened = env->CallBooleanMethod(session_global, hc.session_open, jurl, jagent, connect_ms, read_ms);
+    if (jurl) env->DeleteLocalRef(jurl);
+    if (jagent) env->DeleteLocalRef(jagent);
+    if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) {
+        r.error = ex;
+        return done(r);
+    }
+
+    r.status = static_cast<int>(env->CallIntMethod(session_global, hc.session_status));
+    (void)android_jni::take_java_exception(env);
+    if (!opened) {
+        r.error = read_session_error();
+        if (r.error.empty()) r.error = r.status ? status_error(r.status) : "HTTP request failed";
+        return done(r);
+    }
+    if (!is_2xx(r.status)) {
+        r.error = status_error(r.status);
+        return done(r);
+    }
+
+    if (options.allow_url) {
+        auto jfinal = static_cast<jstring>(env->CallObjectMethod(session_global, hc.session_final_url));
+        if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) {
+            r.error = ex;
+            return done(r);
+        }
+        const std::string final_url = android_jni::jstring_to_utf8(env, jfinal);
+        if (jfinal) env->DeleteLocalRef(jfinal);
+        if (final_url.empty() || !options.allow_url(final_url)) {
+            r.error = "the download was sent to an address it may not come from";
+            return done(r);
+        }
+    }
+
+    const jlong cl = env->CallLongMethod(session_global, hc.session_content_length);
+    (void)android_jni::take_java_exception(env);
+    const std::uint64_t total = cl > 0 ? static_cast<std::uint64_t>(cl) : 0;
+    if (options.max_bytes && total > options.max_bytes) {
+        r.error = "the answer is larger than allowed";
+        return done(r);
+    }
+
+    if (progress && !progress(0, total)) {
+        r.error = "cancelled";
+        return done(r);
+    }
+
+    constexpr std::size_t kChunkSize = 64 * 1024;
+    jbyteArray jbuf = env->NewByteArray(static_cast<jsize>(kChunkSize));
+    if (!jbuf) {
+        r.error = android_jni::take_java_exception(env);
+        if (r.error.empty()) r.error = "out of memory allocating HTTP buffer";
+        return done(r);
+    }
+    std::vector<std::byte> buffer(kChunkSize);
+    std::uint64_t received = 0;
+
+    for (;;) {
+        const jint got = env->CallIntMethod(session_global, hc.session_read, jbuf);
+        if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) {
+            r.error = ex;
+            return done(r);
+        }
+        if (got < 0) {
+            r.error = read_session_error();
+            if (r.error.empty()) r.error = "HTTP read failed";
+            return done(r);
+        }
+        if (got == 0) break;
+        received += static_cast<std::uint64_t>(got);
+        if (options.max_bytes && received > options.max_bytes) {
+            r.error = "the answer is larger than allowed";
+            return done(r);
+        }
+        env->GetByteArrayRegion(jbuf, 0, got, reinterpret_cast<jbyte*>(buffer.data()));
+        if (std::string ex = android_jni::take_java_exception(env); !ex.empty()) {
+            r.error = ex;
+            return done(r);
+        }
+        if (!sink(std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(got))) ||
+            (progress && !progress(received, total))) {
+            r.error = "cancelled";
+            return done(r);
+        }
+    }
+
     if (total && received != total) {
         r.error = "the answer ended early";
         return done(r);

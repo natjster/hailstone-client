@@ -2566,10 +2566,15 @@ void LuaUi::frame(bool draw) {
     lua_State* L = m.L;
     core::frame_sections::Lap lap;
     core::lua_scratch_new_generation(); // (no Lua runs here: a scratch box still held was left by a raise)
+#ifdef __ANDROID__
+    constexpr auto kScriptScanInterval = std::chrono::seconds(30);
+#else
+    constexpr auto kScriptScanInterval = std::chrono::seconds(1);
+#endif
     if (m.scripts.empty() && m.last_scan == Clock::time_point{}) {
         m.last_scan = Clock::now();
         m.scan(true);
-    } else if (m.folders_changed || Clock::now() - m.last_scan >= std::chrono::seconds(1)) { // reload changed scripts
+    } else if (m.folders_changed || Clock::now() - m.last_scan >= kScriptScanInterval) { // reload changed scripts
         m.last_scan = Clock::now();
         m.scan(false);
     }

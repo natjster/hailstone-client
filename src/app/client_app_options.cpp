@@ -218,6 +218,32 @@ bool ClientApp::choose_asset_folder() {
         if (std::string why = data_folder_conflict(r.path, platform::data_dir()); !why.empty())
             log::error("asset folder {}: {}", r.path.string(), why);
     } else {
+#ifdef __ANDROID__
+        // On Android, probe known EverQuest_RoF2 locations automatically and never block startup on a desktop folder
+        // picker dialog. If no RoF2 installation is present yet, create the app-external folder and proceed cleanly to
+        // the gamepad Login screen.
+        const auto candidates = platform::android_rof2_candidates();
+        std::filesystem::path fallback_dir;
+        for (const auto& candidate : candidates) {
+            if (fallback_dir.empty()) fallback_dir = candidate;
+            AssetFolderCheck check = validate_asset_folder(candidate);
+            if (check.ok) {
+                log::info("android asset folder: auto-detected valid RoF2 installation at {}", candidate.string());
+                folder = candidate;
+                remember_asset_folder(config_, *folder);
+                config_.save(config_path_);
+                break;
+            }
+        }
+        if (!folder) {
+            std::error_code ec;
+            if (!fallback_dir.empty()) std::filesystem::create_directories(fallback_dir, ec);
+            folder = fallback_dir.empty() ? platform::data_dir() / "EverQuest_RoF2" : fallback_dir;
+            log::warn("android asset folder: no RoF2 files found yet. Copy your EverQuest RoF2 folder into {} "
+                      "(or /sdcard/Download/EverQuest_RoF2 with All Files Access, or set assets.path in hailstone.ini).",
+                      folder->string());
+        }
+#else
         if (r.reason.empty()) log::info("asset folder: none chosen yet, asking");
         else log::info("asset folder: {} {}", r.reason, r.check.is_directory ? describe(r.check) : "");
         ui::AssetPickerView view;
@@ -231,6 +257,7 @@ bool ClientApp::choose_asset_folder() {
         if (folder) remember_asset_folder(config_, *folder);
         config_.save(config_path_);
         if (!folder) return false;
+#endif
     }
     try {
         game_.set_base(*folder);

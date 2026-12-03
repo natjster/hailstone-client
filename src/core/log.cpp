@@ -11,6 +11,10 @@
 
 #include "platform/process.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace hailstone::log {
 
 namespace {
@@ -144,6 +148,11 @@ void set_file_limit(std::uint64_t bytes) {
     g_file_limit = bytes == 0 ? kDefaultFileLimit : bytes;
 }
 
+void flush() {
+    std::lock_guard lock(g_mutex);
+    if (g_file) std::fflush(g_file);
+}
+
 void close_file() {
     std::lock_guard lock(g_mutex);
     if (g_file) std::fclose(g_file);
@@ -200,9 +209,29 @@ void write(Level level, std::string_view message) {
     message = escape_controls(message, escaped);
     std::lock_guard lock(g_mutex);
     remember_line(tag(level), message);
-    if (g_console.load())
+    if (g_console.load()) {
+#ifdef __ANDROID__
+#if defined(NDEBUG)
+        // Release Android builds mirror only warnings/errors to logcat to avoid per-event logd IPC overhead.
+        if (level >= Level::Warn) {
+            const int prio = level == Level::Error ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN;
+            __android_log_print(prio, "Hailstone", "%.*s", static_cast<int>(message.size()), message.data());
+        }
+#else
+        int prio = ANDROID_LOG_INFO;
+        switch (level) {
+        case Level::Debug: prio = ANDROID_LOG_DEBUG; break;
+        case Level::Info: prio = ANDROID_LOG_INFO; break;
+        case Level::Warn: prio = ANDROID_LOG_WARN; break;
+        case Level::Error: prio = ANDROID_LOG_ERROR; break;
+        }
+        __android_log_print(prio, "Hailstone", "%.*s", static_cast<int>(message.size()), message.data());
+#endif
+#else
         std::fprintf(level >= Level::Warn ? stderr : stdout, "[%s] %.*s\n", tag(level),
                      static_cast<int>(message.size()), message.data());
+#endif
+    }
     if (g_file && !g_file_full) {
         // Flushed at once, so the file holds everything up to a crash.
         const int n = std::fprintf(g_file, "[%s] %.*s\n", tag(level), static_cast<int>(message.size()), message.data());
@@ -215,7 +244,11 @@ void write(Level level, std::string_view message) {
                          static_cast<unsigned long long>(g_file_limit));
             g_file_full = true;
         }
+#if defined(__ANDROID__) && defined(NDEBUG)
+        if (level >= Level::Warn || g_file_full) std::fflush(g_file);
+#else
         std::fflush(g_file);
+#endif
     }
 }
 

@@ -12,6 +12,11 @@ if(NOT SDL3_FOUND)
     GIT_TAG a8589a84226a6202831a3d49ff4edda4acab9acd # release-3.2.24
     SYSTEM)
   set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+  if(ANDROID)
+    # SDLActivity loads libSDL3.so and libmain.so dynamically.
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+  endif()
   FetchContent_MakeAvailable(SDL3)
   # SDL finds Wayland only through pkg-config and quietly builds without it when a package is missing, which left
   # every Linux release up to 0.7.0-beta X11-only. Stop instead; HAILSTONE_ALLOW_NO_WAYLAND=ON builds X11-only on purpose.
@@ -200,14 +205,16 @@ if(HAILSTONE_SANITIZE AND NOT MSVC)
 endif()
 
 # bc7enc_rdo (MIT): BC7 (bc7enc) and BC4/BC5 (rgbcx) encoders for tools/texpack's packs; not the client's.
-FetchContent_Declare(bc7enc_rdo
-  GIT_REPOSITORY https://github.com/richgel999/bc7enc_rdo.git
-  GIT_TAG b9438627eef73a1157e84201b6fa6eb2ffd6d9f0
-  SOURCE_SUBDIR hailstone-sources-only
-  SYSTEM)
-FetchContent_MakeAvailable(bc7enc_rdo)
-add_library(hailstone_bc7enc STATIC ${bc7enc_rdo_SOURCE_DIR}/bc7enc.cpp ${bc7enc_rdo_SOURCE_DIR}/rgbcx.cpp)
-target_include_directories(hailstone_bc7enc SYSTEM PUBLIC ${bc7enc_rdo_SOURCE_DIR})
+if(NOT ANDROID)
+  FetchContent_Declare(bc7enc_rdo
+    GIT_REPOSITORY https://github.com/richgel999/bc7enc_rdo.git
+    GIT_TAG b9438627eef73a1157e84201b6fa6eb2ffd6d9f0
+    SOURCE_SUBDIR hailstone-sources-only
+    SYSTEM)
+  FetchContent_MakeAvailable(bc7enc_rdo)
+  add_library(hailstone_bc7enc STATIC ${bc7enc_rdo_SOURCE_DIR}/bc7enc.cpp ${bc7enc_rdo_SOURCE_DIR}/rgbcx.cpp)
+  target_include_directories(hailstone_bc7enc SYSTEM PUBLIC ${bc7enc_rdo_SOURCE_DIR})
+endif()
 
 # CEF (the Chromium Embedded Framework, BSD): the in-game browser's helper (tools/hailstone-web), with HAILSTONE_BROWSER.
 # Spotify's minimal binary builds, pinned with their SHA-1 (https://cef-builds.spotifycdn.com/index.json). Populated
@@ -246,7 +253,12 @@ endif()
 # CURVE, libsodium or drafts. It is added EXCLUDE_FROM_ALL: only what the client links is built, and none of its
 # install rules reach `cmake --install`. Its CMake files ask for CMake 2.8.12, which CMake 4 refuses without
 # CMAKE_POLICY_VERSION_MINIMUM. HAILSTONE_ACTORS_ZMQ=OFF builds without it: scripts then reach only their own client.
-option(HAILSTONE_ACTORS_ZMQ "Actors between the clients on one machine, over ZeroMQ (libzmq)" ON)
+if(ANDROID)
+  set(HAILSTONE_ACTORS_ZMQ_DEFAULT OFF)
+else()
+  set(HAILSTONE_ACTORS_ZMQ_DEFAULT ON)
+endif()
+option(HAILSTONE_ACTORS_ZMQ "Actors between the clients on one machine, over ZeroMQ (libzmq)" ${HAILSTONE_ACTORS_ZMQ_DEFAULT})
 if(HAILSTONE_ACTORS_ZMQ)
   FetchContent_Declare(libzmq
     GIT_REPOSITORY https://github.com/zeromq/libzmq.git

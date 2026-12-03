@@ -22,6 +22,11 @@
 #include "render/vk_context.h"
 #include "render/zone_renderer.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
 namespace hailstone::app {
 
 namespace {
@@ -271,19 +276,137 @@ void PerfUi::session_section(const char* name, const std::optional<net::SessionS
     row("  longest stall", "%lld ms", static_cast<long long>(s.longest_stall_ms));
 }
 
+void PerfUi::ingest_gpu_sections(const render::VkContext* gpu) {
+    if (!gpu || gpu->gpu_sections_serial() == gpu_serial_) return;
+    gpu_serial_ = gpu->gpu_sections_serial();
+    if (!paused_) {
+        gpu_taken_.clear();
+        for (const auto& s : gpu->gpu_sections()) gpu_taken_.emplace_back(s.name, s.ms);
+        gpu_no_bytes_.clear();
+        gpu_sections_.add_swap(gpu_taken_, gpu_no_bytes_);
+    }
+}
+
+void PerfUi::update_telemetry(const PerfInputs& in) {
+    const auto now = Clock::now();
+#ifdef __ANDROID__
+    if (last_prop_check_ == Clock::time_point{} || now - last_prop_check_ >= std::chrono::seconds(1)) {
+        last_prop_check_ = now;
+        char prop[PROP_VALUE_MAX]{};
+        const int len = __system_property_get("debug.hailstone.perf", prop);
+        android_prop_perf_ = len > 0 && prop[0] == '1';
+    }
+#endif
+    if (want_gpu_timing()) ingest_gpu_sections(in.gpu);
+    const bool log_active = periodic_log_ || android_prop_perf_;
+    if (!log_active) {
+        last_telemetry_log_ = Clock::time_point{};
+        last_telemetry_frame_ = frames_;
+        return;
+    }
+    if (last_telemetry_log_ == Clock::time_point{}) {
+        last_telemetry_log_ = now;
+        last_telemetry_frame_ = frames_;
+        return;
+    }
+    if (now - last_telemetry_log_ < std::chrono::seconds(3) || count_ < 10) return;
+    const std::uint64_t delta_frames = frames_ > last_telemetry_frame_ ? frames_ - last_telemetry_frame_ : 0;
+    const std::size_t n = std::min<std::size_t>(count_, std::max<std::size_t>(1, static_cast<std::size_t>(delta_frames)));
+    last_telemetry_log_ = now;
+    last_telemetry_frame_ = frames_;
+
+    std::vector<float> ms(n);
+    PhaseTimes phase_avg{};
+    float sum_ms = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t slot = (head_ + kFrames - 1 - i) % kFrames;
+        ms[i] = frame_ms_[slot];
+        sum_ms += ms[i];
+        for (std::size_t p = 0; p < kFramePhases; ++p) phase_avg[p] += phase_ms_[slot][p] / static_cast<float>(n);
+    }
+    const float avg_ms = sum_ms / static_cast<float>(n);
+    std::sort(ms.begin(), ms.end());
+    const float p50 = ms[ms.size() / 2];
+    const float p95 = ms[std::min(ms.size() - 1, ms.size() * 95 / 100)];
+    const float p99 = ms[std::min(ms.size() - 1, ms.size() * 99 / 100)];
+    const float max_ms = ms.back();
+    const std::size_t worst_n = std::max<std::size_t>(1, ms.size() / 100);
+    const float worst_avg = std::accumulate(ms.end() - static_cast<std::ptrdiff_t>(worst_n), ms.end(), 0.0f) /
+                            static_cast<float>(worst_n);
+    const float avg_fps = avg_ms > 0.0f ? 1000.0f / avg_ms : 0.0f;
+    const float low1_fps = worst_avg > 0.0f ? 1000.0f / worst_avg : 0.0f;
+    const float cpu_active = phase_avg[static_cast<std::size_t>(FramePhase::Update)] +
+                             phase_avg[static_cast<std::size_t>(FramePhase::Ui)] +
+                             phase_avg[static_cast<std::size_t>(FramePhase::Prepare)] +
+                             phase_avg[static_cast<std::size_t>(FramePhase::Record)];
+
+    const std::size_t tris = in.zone ? in.zone->triangles : 0;
+    const std::size_t zdraws = in.zone ? in.zone->draws : 0;
+    const std::size_t actors = in.actors ? in.actors->instances : 0;
+    const std::size_t adraws = in.actors ? in.actors->draws : 0;
+    const char* zname = in.zone_name.empty() ? "pregame" : in.zone_name.c_str();
+
+    char line1[512];
+    std::snprintf(
+        line1, sizeof line1,
+        "[perf] zone=%s res=%.0fx%.0f n=%zu fps=%.1f 1%%low=%.1f ms(avg/p50/p95/p99/max)=%.2f/%.2f/%.2f/%.2f/%.2f "
+        "| cpu=%.2fms(upd=%.2f ui=%.2f prep=%.2f rec=%.2f) wait=%.2f pres=%.2f slp=%.2f "
+        "| tris=%zu zdraws=%zu actors=%zu/%zu spawns=%zu",
+        zname, static_cast<double>(in.display.x), static_cast<double>(in.display.y), n, static_cast<double>(avg_fps),
+        static_cast<double>(low1_fps), static_cast<double>(avg_ms), static_cast<double>(p50), static_cast<double>(p95),
+        static_cast<double>(p99), static_cast<double>(max_ms), static_cast<double>(cpu_active),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Update)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Ui)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Prepare)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Record)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Wait)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Present)]),
+        static_cast<double>(phase_avg[static_cast<std::size_t>(FramePhase::Sleep)]), tris, zdraws, actors, adraws,
+        in.spawns);
+
+    std::string line2 = "[perf] cpu_top=[";
+    {
+        auto rows = sections_.rows();
+        const std::size_t limit = std::min<std::size_t>(rows.size(), 6);
+        char buf[96];
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (i) line2 += ", ";
+            std::snprintf(buf, sizeof buf, "%s=%.2f(max %.1f)", rows[i].name, static_cast<double>(rows[i].avg_ms),
+                          static_cast<double>(rows[i].max_ms));
+            line2 += buf;
+        }
+    }
+    line2 += "] | gpu=";
+    if (gpu_sections_.frames() > 0) {
+        auto grows = gpu_sections_.rows();
+        float gtotal = 0.0f;
+        for (const auto& r : grows) gtotal += r.avg_ms;
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%.2fms [", static_cast<double>(gtotal));
+        line2 += buf;
+        for (std::size_t i = 0; i < grows.size(); ++i) {
+            if (i) line2 += ", ";
+            std::snprintf(buf, sizeof buf, "%s=%.2f", grows[i].name, static_cast<double>(grows[i].avg_ms));
+            line2 += buf;
+        }
+        line2 += "]";
+    } else {
+        line2 += "n/a";
+    }
+
+    log::info("{}", line1);
+    log::info("{}", line2);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "%s", line1);
+    __android_log_print(ANDROID_LOG_INFO, "HailstonePerf", "%s", line2.c_str());
+#endif
+}
+
 void PerfUi::draw(const PerfInputs& in) {
     if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_P))
         toggle();
     if (!open_) return;
-    if (in.gpu && in.gpu->gpu_sections_serial() != gpu_serial_) {
-        gpu_serial_ = in.gpu->gpu_sections_serial();
-        if (!paused_) {
-            gpu_taken_.clear();
-            for (const auto& s : in.gpu->gpu_sections()) gpu_taken_.emplace_back(s.name, s.ms);
-            gpu_no_bytes_.clear();
-            gpu_sections_.add_swap(gpu_taken_, gpu_no_bytes_);
-        }
-    }
+    ingest_gpu_sections(in.gpu);
 
     ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(480, 80), ImGuiCond_FirstUseEver);

@@ -175,6 +175,9 @@ private:
     bool pointer_left_ = false, pointer_right_ = false; // the pad pointer's buttons as ImGui has them
     std::string focus_request_;
     int focus_frames_ = 0;
+#ifdef __ANDROID__
+    bool android_text_input_ = false;
+#endif
 };
 
 // Whether the keys are the UI's in the current ImGui frame: ImGuiIO::WantCaptureKeyboard, less an item the mouse
