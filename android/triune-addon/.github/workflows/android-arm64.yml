@@ -34,14 +34,17 @@ jobs:
           ssh-key: ${{ secrets.TRIUNE_DEPLOY_KEY }}
           path: projecttriune
 
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r27c
+      - name: Set up Android SDK & NDK r30
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 30.0.16248370
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;30.0.16248370"
 
       - name: Configure & build libhs_projecttriune.so (arm64-v8a, 16 KB aligned)
         run: |
+          NDK_PATH="${ANDROID_SDK_ROOT}/ndk/30.0.16248370"
           cat > android-triune-CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.24)
           project(hs_projecttriune LANGUAGES CXX)
@@ -62,34 +65,20 @@ jobs:
           target_link_options(hs_projecttriune PRIVATE "-Wl,-z,max-page-size=16384")
           EOF
 
-          cmake -S . -B build-android-arm64 \
-            -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-33 \
-            -DANDROID_STL=c++_shared \
-            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
-            -DCMAKE_BUILD_TYPE=Release \
-            -C /dev/null \
-            -DCMAKE_PROJECT_INCLUDE_BEFORE="" \
-            --no-warn-unused-cli \
-            -S . || true
-
-          # Build using the standalone CMakeLists
           mkdir -p src-wrapper
           cp android-triune-CMakeLists.txt src-wrapper/CMakeLists.txt
           ln -s "$PWD/projecttriune" src-wrapper/projecttriune
           ln -s "$PWD/hailstone-client" src-wrapper/hailstone-client
           cmake -S src-wrapper -B build-android-arm64 \
             -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_PATH}/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-33 \
             -DANDROID_STL=c++_shared \
             -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build-android-arm64
-          "${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+          "${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
             --strip-unneeded build-android-arm64/libhs_projecttriune.so
 
       - name: Package projecttriune-android-arm64.zip

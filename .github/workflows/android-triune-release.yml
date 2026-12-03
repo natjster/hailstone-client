@@ -15,11 +15,26 @@ on:
         description: "Optional monotonic integer versionCode override"
         required: false
         default: ""
+      allow_nms_fallback:
+        description: "Allow building without libhs_projecttriune.so if addon zip is unavailable"
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "0 10 * * 0"
+  push:
+    tags:
+      - "android-triune-b*"
+
+concurrency:
+  group: android-triune-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
+
+env:
+  ANDROID_NDK_VERSION: "30.0.16248370"
 
 jobs:
   check-changes:
@@ -30,21 +45,48 @@ jobs:
       client_sha: ${{ steps.check.outputs.client_sha }}
       nms_sha: ${{ steps.check.outputs.nms_sha }}
       triune_addon_tag: ${{ steps.check.outputs.triune_addon_tag }}
+      allow_nms_fallback: ${{ steps.check.outputs.allow_nms_fallback }}
     steps:
+      - name: Validate required secrets
+        env:
+          PLUGINS_READ_TOKEN: ${{ secrets.PLUGINS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PLUGINS_READ_TOKEN" ]; then
+            echo "ERROR: PLUGINS_READ_TOKEN secret is required to access upstream plugin repositories." >&2
+            exit 1
+          fi
+
       - name: Check upstream refs and latest release
         id: check
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PLUGINS_READ_TOKEN }}
+          SELF_GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           NMS_REF: ${{ inputs.nms_ref || 'main' }}
           TRIUNE_REF: ${{ inputs.triune_addon_ref || 'latest' }}
+          ALLOW_FALLBACK: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_nms_fallback == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           CLIENT_SHA="${{ github.sha }}"
-          NMS_SHA=$(gh api "repos/projecthailstone/hailstone-nms/commits/${NMS_REF}" --jq '.sha' 2>/dev/null || echo "")
+
+          NMS_SHA=$(gh api "repos/projecthailstone/hailstone-nms/commits/${NMS_REF}" --jq '.sha')
+          if ! echo "$NMS_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: Failed to resolve 40-char SHA for projecthailstone/hailstone-nms@${NMS_REF} (got: '${NMS_SHA}')" >&2
+            exit 1
+          fi
+
           if [ "$TRIUNE_REF" = "latest" ] || [ "$TRIUNE_REF" = "main" ]; then
-            TRIUNE_TAG=$(gh api "repos/projecthailstone/hailstone-projecttriune-addon/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
+            if ! TRIUNE_TAG=$(gh api "repos/projecthailstone/hailstone-projecttriune-addon/releases/latest" --jq '.tag_name'); then
+              if [ "$ALLOW_FALLBACK" = "true" ]; then
+                echo "WARNING: Failed to query latest triune-addon release; continuing because allow_nms_fallback=true." >&2
+                TRIUNE_TAG=""
+              else
+                echo "ERROR: Failed to query latest release from projecthailstone/hailstone-projecttriune-addon." >&2
+                exit 1
+              fi
+            fi
           else
             TRIUNE_TAG="$TRIUNE_REF"
           fi
@@ -53,17 +95,25 @@ jobs:
           PREV_CLIENT=""
           PREV_NMS=""
           PREV_TRIUNE=""
-          if curl -fsSL "https://github.com/${REPO}/releases/latest/download/release-metadata.json" -o prev.json 2>/dev/null; then
+          HTTP_STATUS=$(GH_TOKEN="$SELF_GH_TOKEN" gh api "repos/${REPO}/releases/latest" --include 2>/dev/null | head -n 1 | awk '{print $2}' || true)
+          if GH_TOKEN="$SELF_GH_TOKEN" gh api "repos/${REPO}/releases/latest" >/dev/null 2>err.txt; then
+            GH_TOKEN="$SELF_GH_TOKEN" gh release download --repo "$REPO" -p "release-metadata.json" -O prev.json --clobber
             LAST_CODE=$(jq -r '.version_code // 0' prev.json)
             PREV_CLIENT=$(jq -r '.client_sha // ""' prev.json)
             PREV_NMS=$(jq -r '.nms_sha // ""' prev.json)
             PREV_TRIUNE=$(jq -r '.triune_addon_tag // ""' prev.json)
+          elif grep -q "404" err.txt; then
+            echo "No previous release found (HTTP 404); starting from LAST_CODE=0."
+          else
+            cat err.txt >&2
+            exit 1
           fi
 
           echo "last_version_code=${LAST_CODE}" >> "$GITHUB_OUTPUT"
           echo "client_sha=${CLIENT_SHA}" >> "$GITHUB_OUTPUT"
           echo "nms_sha=${NMS_SHA}" >> "$GITHUB_OUTPUT"
           echo "triune_addon_tag=${TRIUNE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "allow_nms_fallback=${ALLOW_FALLBACK}" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" != "schedule" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -81,6 +131,7 @@ jobs:
       - name: Checkout hailstone-client
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: hailstone-client
 
       - name: Checkout projecthailstone/hailstone-nms
@@ -88,30 +139,52 @@ jobs:
         with:
           repository: projecthailstone/hailstone-nms
           ref: ${{ inputs.nms_ref || 'main' }}
+          token: ${{ secrets.PLUGINS_READ_TOKEN }}
           path: hailstone-nms
 
-      - name: Fetch Triune Android arm64 asset if published
+      - name: Verify NMS plugin sources
+        run: |
+          set -euo pipefail
+          test -f hailstone-nms/nms_plugin.cpp
+
+      - name: Fetch Triune Android arm64 asset
         id: triune_asset
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PLUGINS_READ_TOKEN }}
           TRIUNE_TAG: ${{ needs.check-changes.outputs.triune_addon_tag }}
+          ALLOW_FALLBACK: ${{ needs.check-changes.outputs.allow_nms_fallback }}
         run: |
           set -euo pipefail
           ZIP_PATH=""
           TRIUNE_VER="${TRIUNE_TAG#v}"
+          REQUIRE_TRIUNE="true"
           if [ -n "$TRIUNE_TAG" ]; then
-            ASSET_URL=$(gh api "repos/projecthailstone/hailstone-projecttriune-addon/releases/tags/${TRIUNE_TAG}" \
-              --jq '.assets[] | select(.name | test("android-arm64.*\\.zip$")) | .browser_download_url' | head -n 1 || true)
-            if [ -n "$ASSET_URL" ]; then
-              curl -fsSL "$ASSET_URL" -o "${{ runner.temp }}/triune-android-arm64.zip"
-              ZIP_PATH="${{ runner.temp }}/triune-android-arm64.zip"
-              echo "Downloaded Triune Android arm64 asset: $ASSET_URL"
-            else
-              echo "No android-arm64 zip in projecthailstone/hailstone-projecttriune-addon (${TRIUNE_TAG}); building with libhs_nms.so + native TriunePatcher."
+            mkdir -p "${{ runner.temp }}/triune"
+            if gh release download "$TRIUNE_TAG" \
+              -R projecthailstone/hailstone-projecttriune-addon \
+              -p "*android-arm64*.zip" \
+              -D "${{ runner.temp }}/triune" \
+              --clobber; then
+              ZIP_PATH=$(find "${{ runner.temp }}/triune" -maxdepth 1 -type f -name '*android-arm64*.zip' | head -n 1 || true)
             fi
           fi
+
+          if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+            if [ "$ALLOW_FALLBACK" = "true" ]; then
+              echo "WARNING: Triune Android arm64 zip unavailable; building NMS-only fallback (allow_nms_fallback=true)." >&2
+              ZIP_PATH=""
+              REQUIRE_TRIUNE="false"
+            else
+              echo "ERROR: Triune Android arm64 zip missing for tag '${TRIUNE_TAG}' and allow_nms_fallback=false." >&2
+              exit 1
+            fi
+          else
+            echo "Downloaded Triune Android arm64 asset: $ZIP_PATH"
+          fi
+
           echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
           echo "triune_ver=${TRIUNE_VER:-1.1.5}" >> "$GITHUB_OUTPUT"
+          echo "require_triune=${REQUIRE_TRIUNE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -122,21 +195,78 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Cache Android SDK NDK and CMake
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT }}/ndk/30.0.16248370
+            ${{ env.ANDROID_SDK_ROOT }}/cmake/3.31.6
+            ${{ env.ANDROID_SDK_ROOT }}/build-tools/35.0.0
+          key: android-sdk-35-cmake3.31.6-ndk30.0.16248370-${{ runner.os }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('hailstone-client/android/gradle/wrapper/gradle-wrapper.properties', 'hailstone-client/android/**/*.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Install Android SDK components and NDK
         run: |
+          set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.31.6" "ndk;28.0.13004108"
+          if [ -f "${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}/source.properties" ] && \
+             [ -d "${ANDROID_SDK_ROOT}/cmake/3.31.6" ] && \
+             [ -d "${ANDROID_SDK_ROOT}/build-tools/35.0.0" ] && \
+             [ -d "${ANDROID_SDK_ROOT}/platforms/android-35" ]; then
+            echo "Android SDK, CMake 3.31.6, and NDK ${ANDROID_NDK_VERSION} restored from cache."
+          else
+            sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.31.6" "ndk;${ANDROID_NDK_VERSION}"
+          fi
 
       - name: Compute versionCode and versionName
         id: ver
         env:
           LAST_CODE: ${{ needs.check-changes.outputs.last_version_code }}
           OVERRIDE_CODE: ${{ inputs.version_code_override }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          BASE_VER=$(grep -E 'project\(hailstone VERSION ' hailstone-client/CMakeLists.txt | sed -E 's/.*VERSION ([0-9.]+).*/\1/' || echo "0.7.4")
-          if [ -n "$OVERRIDE_CODE" ]; then
+          BASE_VER=$(grep -E 'project\(hailstone VERSION ' hailstone-client/CMakeLists.txt | sed -E 's/.*VERSION ([0-9.]+).*/\1/')
+          if [ -z "$BASE_VER" ]; then
+            echo "ERROR: Could not extract project(hailstone VERSION ...) from hailstone-client/CMakeLists.txt" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if [[ "$REF_NAME" =~ ^android-triune-b([0-9]+)$ ]]; then
+              VCODE="${BASH_REMATCH[1]}"
+              TAG="$REF_NAME"
+            else
+              echo "ERROR: Tag '$REF_NAME' does not match ^android-triune-b([0-9]+)$" >&2
+              exit 1
+            fi
+            if [ "$VCODE" -le "$LAST_CODE" ]; then
+              echo "ERROR: Tag versionCode ($VCODE) must be greater than last release versionCode ($LAST_CODE)." >&2
+              exit 1
+            fi
+          elif [ -n "$OVERRIDE_CODE" ]; then
+            if ! [[ "$OVERRIDE_CODE" =~ ^[1-9][0-9]*$ ]]; then
+              echo "ERROR: version_code_override ('$OVERRIDE_CODE') must be a positive integer." >&2
+              exit 1
+            fi
+            if [ "$OVERRIDE_CODE" -le "$LAST_CODE" ]; then
+              echo "ERROR: version_code_override ($OVERRIDE_CODE) must be greater than last release versionCode ($LAST_CODE)." >&2
+              exit 1
+            fi
             VCODE="$OVERRIDE_CODE"
+            TAG="android-triune-b${VCODE}"
           else
             NEXT=$((LAST_CODE + 1))
             if [ "$NEXT" -lt 10 ]; then
@@ -144,9 +274,10 @@ jobs:
             else
               VCODE="$NEXT"
             fi
+            TAG="android-triune-b${VCODE}"
           fi
+
           VNAME="${BASE_VER}-beta"
-          TAG="android-triune-b${VCODE}"
           echo "version_code=${VCODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VNAME}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -174,10 +305,16 @@ jobs:
           HAILSTONE_VERSION_NAME: ${{ steps.ver.outputs.version_name }}
           HAILSTONE_ANDROID_UPDATE_REPO: ${{ github.repository }}
           HAILSTONE_TRIUNE_VERSION: ${{ steps.triune_asset.outputs.triune_ver }}
-          ANDROID_NDK_VERSION: "28.0.13004108"
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
-          GRADLE_ARGS=(":app:assembleRelease" "--no-daemon" "-PhailstoneNdkVersion=28.0.13004108")
+          GRADLE_ARGS=(
+            ":app:assembleRelease"
+            "--no-daemon"
+            "-PhailstoneNdkVersion=${ANDROID_NDK_VERSION}"
+            "-PhailstoneRequireNms=true"
+            "-PhailstoneRequireTriune=${{ steps.triune_asset.outputs.require_triune }}"
+          )
           if [ -n "${{ steps.triune_asset.outputs.zip_path }}" ]; then
             GRADLE_ARGS+=("-PhailstoneTriuneZip=${{ steps.triune_asset.outputs.zip_path }}")
           fi
@@ -187,7 +324,7 @@ jobs:
         if: always()
         run: rm -f "${{ runner.temp }}/release.jks"
 
-      - name: Verify APK signature and stage release artifacts
+      - name: Verify APK signature, integrity, and stage release artifacts
         id: pkg
         env:
           REPO: ${{ github.repository }}
@@ -197,6 +334,7 @@ jobs:
           CLIENT_SHA: ${{ needs.check-changes.outputs.client_sha }}
           NMS_SHA: ${{ needs.check-changes.outputs.nms_sha }}
           TRIUNE_TAG: ${{ needs.check-changes.outputs.triune_addon_tag }}
+          REQUIRE_TRIUNE: ${{ steps.triune_asset.outputs.require_triune }}
         run: |
           set -euo pipefail
           mkdir -p release-out
@@ -206,6 +344,22 @@ jobs:
 
           APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
           "$APKSIGNER" verify --print-certs "release-out/${APK_NAME}"
+
+          APK_CONTENTS=$(unzip -l "release-out/${APK_NAME}")
+          for required in "lib/arm64-v8a/libmain.so" "lib/arm64-v8a/libhs_nms.so" "assets/plugins/nms/bundled.txt"; do
+            if ! echo "$APK_CONTENTS" | grep -q "$required"; then
+              echo "ERROR: APK missing required entry: $required" >&2
+              exit 1
+            fi
+          done
+          if [ "$REQUIRE_TRIUNE" = "true" ]; then
+            for required in "lib/arm64-v8a/libhs_projecttriune.so" "assets/plugins/projecttriune/bundled.txt"; do
+              if ! echo "$APK_CONTENTS" | grep -q "$required"; then
+                echo "ERROR: APK missing required Triune entry: $required" >&2
+                exit 1
+              fi
+            done
+          fi
 
           (cd release-out && sha256sum "${APK_NAME}" > SHA256SUMS)
           SHA=$(awk '{print $1}' release-out/SHA256SUMS)

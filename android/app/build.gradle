@@ -10,8 +10,13 @@ def shaderStageDir = layout.buildDirectory.dir("generated/hailstone_shaders").ge
 def assetStageDir = layout.buildDirectory.dir("generated/hailstone_assets").get().asFile
 def triuneJniStageDir = layout.buildDirectory.dir("generated/triune_jnilibs").get().asFile
 def bundleTriune = (project.findProperty('hailstoneBundleTriune') ?: 'true').toString().toBoolean()
+def requireNms = (project.findProperty('hailstoneRequireNms') ?: 'false').toString().toBoolean()
+def requireTriune = (project.findProperty('hailstoneRequireTriune') ?: 'false').toString().toBoolean()
 def nmsSourceDir = new File(repoRoot.parentFile, 'hailstone-nms')
 def hasNmsPlugin = bundleTriune && new File(nmsSourceDir, 'nms_plugin.cpp').isFile()
+if (requireNms && !hasNmsPlugin) {
+    throw new GradleException("Required NMS plugin sources missing at ${nmsSourceDir}")
+}
 def triuneZipProp = project.findProperty('hailstoneTriuneZip')?.toString() ?: ''
 def triuneSoProp = project.findProperty('hailstoneTriuneSo')?.toString() ?: ''
 def triuneUiProp = project.findProperty('hailstoneTriuneUiDir')?.toString() ?: ''
@@ -206,6 +211,9 @@ android.applicationVariants.configureEach { variant ->
                 }
                 logger.lifecycle("Staged drop-in Project Triune native plugin: ${soFile}")
             }
+            if (requireTriune && !new File(triuneJniStageDir, 'arm64-v8a/libhs_projecttriune.so').isFile()) {
+                throw new GradleException("Required Project Triune native plugin (libhs_projecttriune.so) missing")
+            }
         }
     }
 
@@ -280,6 +288,9 @@ android.applicationVariants.configureEach { variant ->
                 }
                 logger.lifecycle("Staged bundled plugin nms (sha256=${nmsSha.substring(0, 12)}...)")
             }
+            if (requireNms && !new File(assetStageDir, 'plugins/nms/bundled.txt').isFile()) {
+                throw new GradleException("Required NMS plugin assets (plugins/nms/bundled.txt) missing")
+            }
 
             def stagedTriuneSo = new File(triuneJniStageDir, 'arm64-v8a/libhs_projecttriune.so')
             if (bundleTriune && stagedTriuneSo.isFile()) {
@@ -318,6 +329,9 @@ android.applicationVariants.configureEach { variant ->
                     w.write("description Project Triune server plugin\n")
                 }
                 logger.lifecycle("Staged bundled plugin projecttriune (sha256=${ptSha.substring(0, 12)}...)")
+            }
+            if (requireTriune && (!stagedTriuneSo.isFile() || !new File(assetStageDir, 'plugins/projecttriune/bundled.txt').isFile())) {
+                throw new GradleException("Required Project Triune plugin (.so + bundled.txt) missing")
             }
 
             def allFiles = []
