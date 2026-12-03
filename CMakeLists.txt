@@ -405,6 +405,7 @@ add_library(hailstone_engine STATIC
   src/app/login_token_session.cpp
   src/app/updater.cpp
   src/app/update_install.cpp
+  src/app/android_updater.cpp
   src/app/addon_dependency_gate.cpp
   src/app/addon_install.cpp
   src/app/addon_manager.cpp
@@ -1034,7 +1035,6 @@ set(HAILSTONE_CLIENT_SOURCES
   src/app/input_script.cpp src/app/model_viewer.cpp src/app/client_app_import.cpp)
 
 if(ANDROID)
-  list(APPEND HAILSTONE_CLIENT_SOURCES src/app/android_updater.cpp)
   add_library(main SHARED ${HAILSTONE_CLIENT_SOURCES})
   target_compile_options(main PRIVATE ${HAILSTONE_WARNINGS})
   target_link_libraries(main PRIVATE hailstone_engine)
@@ -1291,6 +1291,8 @@ if(HAILSTONE_BUILD_TESTS)
     tests/zip_read_test.cpp
     tests/http_get_test.cpp
     tests/updater_test.cpp
+    tests/android_updater_test.cpp
+    tests/triune_patcher_test.cpp
     tests/addon_dependency_test.cpp
     tests/addon_manifest_test.cpp
     tests/addon_index_test.cpp

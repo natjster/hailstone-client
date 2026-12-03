@@ -149,14 +149,27 @@ struct WakeLockGuard {
 bool is_allowed_triune_url(std::string_view url) {
     constexpr std::string_view kPrefix = "https://";
     if (url.size() <= kPrefix.size()) return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7F || c == '\\' || c == '?' || c == '#') return false;
+    }
     for (std::size_t i = 0; i < kPrefix.size(); ++i) {
         if (std::tolower(static_cast<unsigned char>(url[i])) != kPrefix[i]) return false;
     }
     std::string_view rest = url.substr(kPrefix.size());
-    const std::size_t slash = rest.find('/');
-    const std::string_view host_port = slash == std::string_view::npos ? rest : rest.substr(0, slash);
-    const std::size_t colon = host_port.find(':');
-    const std::string_view host = colon == std::string_view::npos ? host_port : host_port.substr(0, colon);
+    const std::size_t auth_end = rest.find_first_of("/?#");
+    const std::string_view authority =
+        auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+    if (authority.empty()) return false;
+    if (authority.find_first_of("@[]") != std::string_view::npos) return false;
+
+    const std::size_t colon = authority.find(':');
+    std::string_view host = authority;
+    if (colon != std::string_view::npos) {
+        if (authority.find(':', colon + 1) != std::string_view::npos) return false;
+        const std::string_view port = authority.substr(colon + 1);
+        if (port != "443") return false;
+        host = authority.substr(0, colon);
+    }
     return iequals(host, "patch.bestemu.com");
 }
 
@@ -305,7 +318,9 @@ bool parse_triune_manifest(std::string_view yaml, TriuneManifest& out, std::stri
     }
 
     if (!flush_current()) return false;
-    if (out.download_prefix.empty() || !is_allowed_triune_url(out.download_prefix)) {
+    if (out.download_prefix.empty() ||
+        out.download_prefix.find_first_of("?#") != std::string::npos ||
+        !is_allowed_triune_url(out.download_prefix)) {
         if (error) *error = "invalid or disallowed downloadprefix: " + out.download_prefix;
         return false;
     }
@@ -550,6 +565,11 @@ void TriunePatcher::run(TriunePatchMode mode, TriuneChannel ch, fs::path game_di
         }
 
         const std::string url = manifest.download_prefix + percent_encode_triune_path(e.raw_name);
+        if (!is_allowed_triune_url(url)) {
+            ++p.errors;
+            log::warn("triune patcher: disallowed download URL: {}", url);
+            continue;
+        }
         p.current_file = e.rel_path;
         set_progress(p);
 
