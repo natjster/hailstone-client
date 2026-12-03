@@ -404,6 +404,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
             release-out/hailstone-triune-arm64-v8a.apk \
             release-out/SHA256SUMS \
             release-out/release-metadata.json \
