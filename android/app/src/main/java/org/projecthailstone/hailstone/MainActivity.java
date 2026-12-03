@@ -23,6 +23,7 @@ public class MainActivity extends SDLActivity {
     private static final String TAG = "HailstoneActivity";
     private static final int REQUEST_CODE_OPEN_TREE = 0x4853;
     private static final int REQUEST_CODE_ALL_FILES_ACCESS = 0x4854;
+    static final int REQUEST_CODE_INSTALL_PACKAGES = 0x4855;
     private static final String EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents";
     private static final String DOWNLOADS_AUTHORITY = "com.android.providers.downloads.documents";
 
@@ -338,6 +339,10 @@ public class MainActivity extends SDLActivity {
                                 + ". Grant it in Android Settings or place EverQuest_RoF2 in "
                                 + "Android/data/org.projecthailstone.hailstone/files/EverQuest_RoF2.");
             }
+            return;
+        }
+        if (requestCode == REQUEST_CODE_INSTALL_PACKAGES) {
+            AndroidSelfUpdater.onInstallPermissionResult(this);
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);

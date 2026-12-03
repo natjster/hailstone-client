@@ -3,6 +3,7 @@
 #ifdef __ANDROID__
 
 #include <jni.h>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -67,14 +68,26 @@ struct ActivityClasses {
     jmethodID release_patch_wake_lock = nullptr;
 };
 
+struct SelfUpdaterClasses {
+    jclass cls = nullptr;
+    jmethodID get_installed_version_code = nullptr;
+    jmethodID get_installed_version_name = nullptr;
+    jmethodID get_default_update_repo = nullptr;
+    jmethodID get_update_cache_dir = nullptr;
+    jmethodID cleanup_update_cache = nullptr;
+    jmethodID install_apk = nullptr;
+};
+
 // Cached global class/method handles populated in JNI_OnLoad (on the app ClassLoader thread).
 const HttpClasses& http_classes();
 const CredentialsClasses& credentials_classes();
 const ActivityClasses& activity_classes();
+const SelfUpdaterClasses& self_updater_classes();
 
 bool http_ready();
 bool credentials_ready();
 bool folder_picker_ready();
+bool self_updater_ready();
 
 // Returns a local reference to the Android Context/Activity (caller deletes or uses ScopedLocalFrame).
 jobject get_android_activity(JNIEnv* env);
@@ -87,5 +100,19 @@ std::string jbytearray_to_bytes(JNIEnv* env, jbyteArray array);
 std::string take_java_exception(JNIEnv* env);
 
 } // namespace hailstone::platform::android_jni
+
+namespace hailstone::platform {
+
+using SelfUpdateInstallCallback = void (*)(int status, std::string_view message);
+void set_android_self_update_install_callback(SelfUpdateInstallCallback cb);
+
+std::int64_t android_installed_version_code();
+std::string android_installed_version_name();
+std::string android_default_update_repo();
+std::string android_update_cache_dir();
+void android_cleanup_update_cache();
+int android_install_apk(std::string_view apk_path);
+
+} // namespace hailstone::platform
 
 #endif

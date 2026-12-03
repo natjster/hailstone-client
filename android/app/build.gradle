@@ -16,6 +16,36 @@ def triuneZipProp = project.findProperty('hailstoneTriuneZip')?.toString() ?: ''
 def triuneSoProp = project.findProperty('hailstoneTriuneSo')?.toString() ?: ''
 def triuneUiProp = project.findProperty('hailstoneTriuneUiDir')?.toString() ?: ''
 def dropinDir = new File(repoRoot, 'android/triune-dropin')
+def hailstoneVersionCode = ((project.findProperty('hailstoneVersionCode') ?: System.getenv('HAILSTONE_VERSION_CODE') ?: '1').toString()).toInteger()
+def hailstoneVersionName = (project.findProperty('hailstoneVersionName') ?: System.getenv('HAILSTONE_VERSION_NAME') ?: '0.7.4-beta').toString()
+def hailstoneNdkVersion = (project.findProperty('hailstoneNdkVersion') ?: System.getenv('ANDROID_NDK_VERSION') ?: '30.0.16248370').toString()
+def hailstoneUpdateRepo = (project.findProperty('hailstoneUpdateRepo') ?: System.getenv('HAILSTONE_ANDROID_UPDATE_REPO') ?: 'natjster/hailstone-client').toString()
+def hailstoneTriuneVersion = (project.findProperty('hailstoneTriuneVersion') ?: System.getenv('HAILSTONE_TRIUNE_VERSION') ?: '1.1.5').toString()
+def allowDebugSigning = (project.findProperty('hailstoneAllowDebugSigning') ?: 'false').toString().toBoolean()
+
+def releaseKeystoreProps = [:]
+def envKeystorePath = System.getenv('HAILSTONE_KEYSTORE_PATH')
+def envKeystorePass = System.getenv('HAILSTONE_KEYSTORE_PASSWORD')
+def envKeyAlias = System.getenv('HAILSTONE_KEY_ALIAS')
+def envKeyPass = System.getenv('HAILSTONE_KEY_PASSWORD')
+if (envKeystorePath && envKeystorePass && envKeyAlias && envKeyPass) {
+    releaseKeystoreProps.storeFile = envKeystorePath
+    releaseKeystoreProps.storePassword = envKeystorePass
+    releaseKeystoreProps.keyAlias = envKeyAlias
+    releaseKeystoreProps.keyPassword = envKeyPass
+} else {
+    def keystorePropsFile = rootProject.file('keystore.properties')
+    if (keystorePropsFile.isFile()) {
+        def props = new Properties()
+        keystorePropsFile.withInputStream { props.load(it) }
+        releaseKeystoreProps.storeFile = props.getProperty('storeFile')
+        releaseKeystoreProps.storePassword = props.getProperty('storePassword')
+        releaseKeystoreProps.keyAlias = props.getProperty('keyAlias')
+        releaseKeystoreProps.keyPassword = props.getProperty('keyPassword')
+    }
+}
+def hasReleaseSigning = releaseKeystoreProps.storeFile && new File(releaseKeystoreProps.storeFile.toString()).isFile() &&
+                        releaseKeystoreProps.storePassword && releaseKeystoreProps.keyAlias && releaseKeystoreProps.keyPassword
 
 def sha256Hex = { File f ->
     def d = MessageDigest.getInstance('SHA-256')
@@ -31,14 +61,19 @@ android {
     namespace 'org.projecthailstone.hailstone'
     compileSdk 35
     buildToolsVersion '35.0.0'
-    ndkVersion '30.0.16248370'
+    ndkVersion hailstoneNdkVersion
+
+    buildFeatures {
+        buildConfig true
+    }
 
     defaultConfig {
         applicationId 'org.projecthailstone.hailstone'
         minSdk 33
         targetSdk 35
-        versionCode 1
-        versionName '0.7.4-beta'
+        versionCode hailstoneVersionCode
+        versionName hailstoneVersionName
+        buildConfigField 'String', 'ANDROID_UPDATE_REPO', "\"${hailstoneUpdateRepo.replace('"', '')}\""
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -62,13 +97,28 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(releaseKeystoreProps.storeFile)
+                storePassword releaseKeystoreProps.storePassword
+                keyAlias releaseKeystoreProps.keyAlias
+                keyPassword releaseKeystoreProps.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             debuggable true
             jniDebuggable true
         }
         release {
-            signingConfig signingConfigs.debug
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            } else if (allowDebugSigning) {
+                signingConfig signingConfigs.debug
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             externalNativeBuild {
@@ -109,6 +159,16 @@ android {
 android.applicationVariants.configureEach { variant ->
     def variantCap = variant.name.capitalize()
     def isDebug = variant.buildType.name == 'debug'
+    if (!isDebug && !hasReleaseSigning && !allowDebugSigning) {
+        variant.assembleProvider.configure {
+            doFirst {
+                throw new GradleException(
+                    "Release signing not configured. Set HAILSTONE_KEYSTORE_PATH/PASSWORD/ALIAS/PASSWORD " +
+                    "or create android/keystore.properties (or pass -PhailstoneAllowDebugSigning=true)."
+                )
+            }
+        }
+    }
 
     variant.javaCompileProvider.configure {
         dependsOn(tasks.matching {
@@ -233,8 +293,7 @@ android.applicationVariants.configureEach { variant ->
                         def first = uiCandidates.first().toPath()
                         for (int i = 0; i < first.nameCount; i++) {
                             if (first.getName(i).toString() == 'ui') {
-                                ptUiSrc = first.subpath(0, i + 1).toFile()
-                                if (!ptUiSrc.isAbsolute()) ptUiSrc = new File('/', ptUiSrc.path)
+                                ptUiSrc = (first.root != null ? first.root.resolve(first.subpath(0, i + 1)) : first.subpath(0, i + 1)).toFile()
                                 break
                             }
                         }
@@ -255,7 +314,7 @@ android.applicationVariants.configureEach { variant ->
                     w.write("name projecttriune\n")
                     w.write("soname libhs_projecttriune.so\n")
                     w.write("sha256 ${ptSha}\n")
-                    w.write("version 1.1.5\n")
+                    w.write("version ${hailstoneTriuneVersion}\n")
                     w.write("description Project Triune server plugin\n")
                 }
                 logger.lifecycle("Staged bundled plugin projecttriune (sha256=${ptSha.substring(0, 12)}...)")

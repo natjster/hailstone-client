@@ -76,7 +76,8 @@ struct UpdateNotice {
     std::string message; // a note of its own (an update rolled back at start), shown with any state
     bool has_package = false;      // available: it can be downloaded here (else from its page, by hand)
     bool install_on_quit = true;   // ready: installed when the client quits
-    bool can_restart = false;      // ready: "Restart now" can go (no box set window is running)
+    bool can_restart = false;      // ready: "Restart now" (or "Install update" on Android) can go
+    bool is_android = false;       // Android APK self-updater flow
     float progress = -1.0f;        // downloading: 0..1, -1 unknown
     // What the corner of the login screen says about this build (update_status_text): "off" (no updates here,
     // off_reason why), "checking", "uptodate", "newer" (state says what is under way), "unknown" (the check failed),

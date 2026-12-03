@@ -1034,6 +1034,7 @@ set(HAILSTONE_CLIENT_SOURCES
   src/app/input_script.cpp src/app/model_viewer.cpp src/app/client_app_import.cpp)
 
 if(ANDROID)
+  list(APPEND HAILSTONE_CLIENT_SOURCES src/app/android_updater.cpp)
   add_library(main SHARED ${HAILSTONE_CLIENT_SOURCES})
   target_compile_options(main PRIVATE ${HAILSTONE_WARNINGS})
   target_link_libraries(main PRIVATE hailstone_engine)

@@ -13,6 +13,7 @@ namespace hailstone::app {
 struct ClientOptions {
     std::string game_dir;
     std::string classic_dir; // --classic-dir: the classic folder, over hailstone.ini assets.classic
+    std::string android_feed_url; // --android-feed-url: runtime override for update.android_feed_url
     bool validation = false;
     int frames = 0;          // exit after this many frames (0 = until closed)
     int bench_frames = 0;    // --bench: time this many frames in the settled zone, log them, quit (app/frame_bench.h)

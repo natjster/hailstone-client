@@ -25,4 +25,8 @@ luac.out
 /android/app/build/
 /android/app/.cxx/
 /android/app/src/debug/jniLibs/
+*.jks
+*.keystore
+keystore.properties
+/android/keystore.properties
 

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 #include <SDL3/SDL_system.h>
 #include <android/log.h>
@@ -16,6 +17,9 @@ std::atomic<JavaVM*> g_vm{nullptr};
 HttpClasses g_http{};
 CredentialsClasses g_credentials{};
 ActivityClasses g_activity{};
+SelfUpdaterClasses g_self_updater{};
+std::mutex g_self_update_cb_mu;
+hailstone::platform::SelfUpdateInstallCallback g_self_update_cb = nullptr;
 
 jclass find_global_class(JNIEnv* env, const char* name) {
     jclass local = env->FindClass(name);
@@ -67,9 +71,27 @@ void cache_classes(JNIEnv* env) {
         g_activity.release_patch_wake_lock = find_method(env, cls, "releasePatchWakeLock", "()V", true);
     }
 
+    // AndroidSelfUpdater (optional until compiled into APK)
+    if (jclass cls = find_global_class(env, "org/projecthailstone/hailstone/AndroidSelfUpdater")) {
+        g_self_updater.cls = cls;
+        g_self_updater.get_installed_version_code =
+            find_method(env, cls, "getInstalledVersionCode", "(Landroid/content/Context;)J", true);
+        g_self_updater.get_installed_version_name =
+            find_method(env, cls, "getInstalledVersionName", "(Landroid/content/Context;)Ljava/lang/String;", true);
+        g_self_updater.get_default_update_repo =
+            find_method(env, cls, "getDefaultUpdateRepo", "()Ljava/lang/String;", true);
+        g_self_updater.get_update_cache_dir =
+            find_method(env, cls, "getUpdateCacheDir", "(Landroid/content/Context;)Ljava/lang/String;", true);
+        g_self_updater.cleanup_update_cache =
+            find_method(env, cls, "cleanupUpdateCache", "(Landroid/content/Context;)V", true);
+        g_self_updater.install_apk =
+            find_method(env, cls, "installApk", "(Landroid/content/Context;Ljava/lang/String;)I", true);
+    }
+
     __android_log_print(ANDROID_LOG_INFO, "HailstoneJNI",
-                        "JNI_OnLoad cached: http=%d credentials=%d folder_picker=%d",
-                        http_ready() ? 1 : 0, credentials_ready() ? 1 : 0, folder_picker_ready() ? 1 : 0);
+                        "JNI_OnLoad cached: http=%d credentials=%d folder_picker=%d self_updater=%d",
+                        http_ready() ? 1 : 0, credentials_ready() ? 1 : 0, folder_picker_ready() ? 1 : 0,
+                        self_updater_ready() ? 1 : 0);
 }
 
 } // namespace
@@ -121,6 +143,7 @@ ScopedLocalFrame::~ScopedLocalFrame() {
 const HttpClasses& http_classes() { return g_http; }
 const CredentialsClasses& credentials_classes() { return g_credentials; }
 const ActivityClasses& activity_classes() { return g_activity; }
+const SelfUpdaterClasses& self_updater_classes() { return g_self_updater; }
 
 bool http_ready() {
     return g_http.session_cls && g_http.session_ctor && g_http.session_open && g_http.session_read &&
@@ -134,6 +157,13 @@ bool credentials_ready() {
 }
 
 bool folder_picker_ready() { return g_activity.cls && g_activity.open_folder_picker; }
+
+bool self_updater_ready() {
+    return g_self_updater.cls && g_self_updater.get_installed_version_code &&
+           g_self_updater.get_installed_version_name && g_self_updater.get_default_update_repo &&
+           g_self_updater.get_update_cache_dir && g_self_updater.cleanup_update_cache &&
+           g_self_updater.install_apk;
+}
 
 jobject get_android_activity(JNIEnv* env) {
     if (!env) return nullptr;
@@ -218,7 +248,111 @@ void release_patch_wake_lock() {
     if (jni.get()->ExceptionCheck()) jni.get()->ExceptionClear();
 }
 
+void set_android_self_update_install_callback(SelfUpdateInstallCallback cb) {
+    std::lock_guard<std::mutex> lock(android_jni::g_self_update_cb_mu);
+    android_jni::g_self_update_cb = cb;
+}
+
+std::int64_t android_installed_version_code() {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.get_installed_version_code) return 0;
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    jobject ctx = android_jni::get_android_activity(jni.get());
+    if (!ctx) return 0;
+    jlong code = jni.get()->CallStaticLongMethod(su.cls, su.get_installed_version_code, ctx);
+    if (jni.get()->ExceptionCheck()) {
+        jni.get()->ExceptionClear();
+        return 0;
+    }
+    return static_cast<std::int64_t>(code);
+}
+
+std::string android_installed_version_name() {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.get_installed_version_name) return {};
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    jobject ctx = android_jni::get_android_activity(jni.get());
+    if (!ctx) return {};
+    auto str = static_cast<jstring>(jni.get()->CallStaticObjectMethod(su.cls, su.get_installed_version_name, ctx));
+    if (jni.get()->ExceptionCheck()) {
+        jni.get()->ExceptionClear();
+        return {};
+    }
+    return android_jni::jstring_to_utf8(jni.get(), str);
+}
+
+std::string android_default_update_repo() {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.get_default_update_repo) return {};
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    auto str = static_cast<jstring>(jni.get()->CallStaticObjectMethod(su.cls, su.get_default_update_repo));
+    if (jni.get()->ExceptionCheck()) {
+        jni.get()->ExceptionClear();
+        return {};
+    }
+    return android_jni::jstring_to_utf8(jni.get(), str);
+}
+
+std::string android_update_cache_dir() {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.get_update_cache_dir) return {};
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    jobject ctx = android_jni::get_android_activity(jni.get());
+    if (!ctx) return {};
+    auto str = static_cast<jstring>(jni.get()->CallStaticObjectMethod(su.cls, su.get_update_cache_dir, ctx));
+    if (jni.get()->ExceptionCheck()) {
+        jni.get()->ExceptionClear();
+        return {};
+    }
+    return android_jni::jstring_to_utf8(jni.get(), str);
+}
+
+void android_cleanup_update_cache() {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.cleanup_update_cache) return;
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    jobject ctx = android_jni::get_android_activity(jni.get());
+    if (!ctx) return;
+    jni.get()->CallStaticVoidMethod(su.cls, su.cleanup_update_cache, ctx);
+    if (jni.get()->ExceptionCheck()) jni.get()->ExceptionClear();
+}
+
+int android_install_apk(std::string_view apk_path) {
+    android_jni::ScopedJniEnv jni;
+    const auto& su = android_jni::self_updater_classes();
+    if (!jni || !su.cls || !su.install_apk) return -1;
+    android_jni::ScopedLocalFrame frame(jni.get(), 8);
+    jobject ctx = android_jni::get_android_activity(jni.get());
+    jstring jpath = android_jni::utf8_to_jstring(jni.get(), apk_path);
+    if (!ctx || !jpath) return -1;
+    jint rc = jni.get()->CallStaticIntMethod(su.cls, su.install_apk, ctx, jpath);
+    if (jni.get()->ExceptionCheck()) {
+        jni.get()->ExceptionClear();
+        return -1;
+    }
+    return static_cast<int>(rc);
+}
+
 } // namespace hailstone::platform
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_projecthailstone_hailstone_AndroidSelfUpdater_nativeOnSelfUpdateInstallResult(
+    JNIEnv* env, jclass, jint status, jstring message) {
+    std::string msg = hailstone::platform::android_jni::jstring_to_utf8(env, message);
+    hailstone::platform::SelfUpdateInstallCallback cb = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(hailstone::platform::android_jni::g_self_update_cb_mu);
+        cb = hailstone::platform::android_jni::g_self_update_cb;
+    }
+    if (cb) {
+        cb(static_cast<int>(status), msg);
+    }
+}
 
 extern "C" JNIEXPORT __attribute__((visibility("default"))) jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (!vm) return JNI_ERR;

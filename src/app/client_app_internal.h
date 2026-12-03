@@ -7,6 +7,9 @@
 #include <exception>
 
 #include "app/updater.h"
+#ifdef __ANDROID__
+#include "app/android_updater.h"
+#endif
 #include "app/triune_patcher.h"
 #include "app/frame_pace.h"
 #include "app/config_save_debounce.h"
@@ -1509,6 +1512,9 @@ private:
     platform::ChildProcesses tools_;       // the tool add-ons the player started (left running when Hailstone quits)
     // The updater (app/client_app_update.cpp, docs/updater.md): null when updates are off for this run.
     std::unique_ptr<Updater> updater_;
+#ifdef __ANDROID__
+    std::unique_ptr<AndroidUpdater> android_updater_;
+#endif
     UpdateSettings update_settings_;
     bool update_restart_ = false;   // Restart now: install at the end of the run, then start the new version
     bool update_asked_ = false;     // the player pressed Download this run (a quit may then install it)

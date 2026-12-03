@@ -360,8 +360,14 @@ std::string update_notice_text(const UpdateNotice& n) {
                    ? std::format("Downloading Hailstone {}: {}%", n.version, static_cast<int>(n.progress * 100.0f))
                    : std::format("Downloading Hailstone {}...", n.version);
     } else if (n.state == "ready") {
-        text = n.install_on_quit ? std::format("Hailstone {} is downloaded: it is installed when you quit.", n.version)
-                                 : std::format("Hailstone {} is downloaded.", n.version);
+        if (n.is_android) {
+            text = std::format("Hailstone {} is downloaded and verified. Tap Install update.", n.version);
+        } else {
+            text = n.install_on_quit ? std::format("Hailstone {} is downloaded: it is installed when you quit.", n.version)
+                                     : std::format("Hailstone {} is downloaded.", n.version);
+        }
+    } else if (n.state == "installing") {
+        text = std::format("Installing Hailstone {}...", n.version);
     } else if (n.state == "failed") {
         text = std::format("The update to Hailstone {} failed: {}", n.version, n.error);
     }
@@ -377,7 +383,10 @@ std::string update_status_text(const UpdateNotice& n) {
         return std::format("Not up to date: the update feed went back to {} ({} was out)", n.version, n.seen);
     if (n.check == "newer") {
         if (n.state == "downloading") return std::format("Downloading {}...", n.version);
-        if (n.state == "ready") return std::format("{} is ready: restart to update", n.version);
+        if (n.state == "installing") return std::format("Installing {}...", n.version);
+        if (n.state == "ready")
+            return n.is_android ? std::format("{} is ready to install", n.version)
+                                : std::format("{} is ready: restart to update", n.version);
         if (n.state == "failed") return std::format("The update to {} failed", n.version);
         return std::format("Version {} is out", n.version);
     }
@@ -402,7 +411,8 @@ LoginAction update_notice(const UpdateNotice& n) {
     };
     if (n.state == "available" && n.has_package) button("Download", LoginAction::UpdateDownload);
     if (n.state == "failed") button("Try again", LoginAction::UpdateDownload);
-    if (n.state == "ready" && n.can_restart) button("Restart now", LoginAction::UpdateRestart);
+    if (n.state == "ready" && n.can_restart)
+        button(n.is_android ? "Install update" : "Restart now", LoginAction::UpdateRestart);
     if (!n.notes.empty() && !n.state.empty()) button("Release notes", LoginAction::UpdateNotes);
     if (n.state == "available") button("Skip this version", LoginAction::UpdateSkip);
     return action;

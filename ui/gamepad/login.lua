@@ -386,8 +386,14 @@ end
 local function updateRow(v, x0, y, x1, w)
   local u = v.update
   y = y + P.status({ text = u.text, error = u.state == "failed" }, false, x0, y, x1)
+  if u.state == "downloading" and u.progress and u.progress >= 0 then
+    y = y + px(6)
+    P.at(x0, y)
+    ui.ProgressBar(u.progress, w, px(6), "")
+    y = y + px(6)
+  end
   local items = {}
-  if u.canRestart then items[#items + 1] = { "##updrestart", "Restart now", "updateRestart" } end
+  if u.canRestart then items[#items + 1] = { "##updrestart", u.restartLabel or "Restart now", "updateRestart" } end
   if u.canDownload then
     items[#items + 1] = { "##upddownload", u.state == "failed" and "Try again" or "Download", "updateDownload" }
   end

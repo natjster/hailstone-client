@@ -441,6 +441,8 @@ void emit_login(Out& o, const ui::LoginView& v) {
         o.str("error", u.error);
         o.boolean("canDownload", (u.state == "available" && u.has_package) || u.state == "failed");
         o.boolean("canRestart", u.state == "ready" && u.can_restart);
+        o.boolean("isAndroid", u.is_android);
+        o.str("restartLabel", u.is_android ? "Install update" : "Restart now");
         o.boolean("canSkip", u.state == "available");
         o.boolean("hasNotes", !u.notes.empty() && !u.state.empty());
         o.number("progress", static_cast<double>(u.progress));

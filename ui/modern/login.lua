@@ -1566,7 +1566,10 @@ local function updateNotice(view, s)
     if clicked then API.pregame.LoginDo(action) end
     P.Tip(tip)
   end
-  if u.canRestart then button("Restart now", "updateRestart", true, "Install " .. u.version .. " and start it") end
+  if u.canRestart then
+    local label = u.restartLabel or "Restart now"
+    button(label, "updateRestart", true, "Install " .. u.version)
+  end
   if u.canDownload then
     button(u.state == "failed" and "Try again" or "Download", "updateDownload", true, "Download " .. u.version)
   end

@@ -97,6 +97,7 @@ struct Options {
     double bench_settle = -1.0; // --bench-settle: seconds ready before timing (< 0: the viewer 2, the client 10)
     std::string game_dir;
     std::string classic_dir;
+    std::string android_feed_url;
     std::string zone;
     int clip_plane = 15;
     std::optional<glm::vec3> position;
@@ -429,6 +430,9 @@ Options parse_args(int argc, char** argv) {
         } else if (arg("--classic-dir")) {
             need(1);
             o.classic_dir = argv[++i];
+        } else if (arg("--android-feed-url")) {
+            need(1);
+            o.android_feed_url = argv[++i];
         } else if (arg("--zone")) {
             need(1);
             o.zone = argv[++i];
@@ -935,21 +939,15 @@ int main(int argc, char** argv) {
             // (update_at_start_allowed); the next start without a ticket finishes what update_at_start would do.
             // A box set's other windows leave updates and add-ons to the first window, which waits for them to quit
             // before it installs (app/updater.h kBoxChildArg).
-#ifdef __ANDROID__
-            // APK updates are distributed as APKs, not desktop zip self-updates, while the Add-on Store runs normally.
-            c.updates = false;
-            c.addons =
-                app::run_has_updates(opts.frames + opts.bench_frames, !opts.screenshot.empty(), opts.box_child);
-#else
             c.updates =
                 app::run_has_updates(opts.frames + opts.bench_frames, !opts.screenshot.empty(), opts.box_child);
             c.addons = c.updates;
-#endif
             c.box_child = opts.box_child;
             c.no_enter = opts.no_enter;
             // While it runs, a player's run (a box set's window too) holds a claim on the folder: no other Hailstone
             // installs or rolls back an update under it (app/update_install.h claim_running).
             std::optional<platform::ScopedFileLock> running_claim;
+#ifndef __ANDROID__
             if (c.updates && app::update_at_start_allowed(opts.login_launch)) {
                 // A cut-off install, or an update that never reached the login screen, is put back first; when the
                 // folder then holds another version than this one, that one is started instead.
@@ -964,8 +962,10 @@ int main(int argc, char** argv) {
             } else if (c.updates || c.box_child) {
                 running_claim = app::claim_running(platform::install_dir());
             }
+#endif
             c.game_dir = opts.game_dir;
             c.classic_dir = opts.classic_dir;
+            c.android_feed_url = opts.android_feed_url;
             c.validation = opts.validation;
             c.frames = opts.frames;
             c.bench_frames = opts.bench_frames;
