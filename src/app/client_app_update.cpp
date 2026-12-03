@@ -195,8 +195,10 @@ void ClientApp::update_login_action(ui::LoginAction action) {
         break;
     case ui::LoginAction::UpdateSkip:
         android_updater_->skip();
-        config_.set("update.skip", s.version);
-        config_.save(config_path_);
+        if (!s.skip_key.empty()) {
+            config_.set("update.skip", s.skip_key);
+            config_.save(config_path_);
+        }
         break;
     case ui::LoginAction::UpdateNotes:
         if (!s.notes.empty() && !platform::open_url(s.notes))

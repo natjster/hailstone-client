@@ -1,27 +1,31 @@
 #include "app/android_updater.h"
 
-#ifdef __ANDROID__
-
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
-#include <filesystem>
+#include <cstdint>
 #include <format>
-#include <fstream>
 #include <optional>
 #include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/sha256.h"
+
+#ifdef __ANDROID__
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 #include "core/log.h"
-#include "core/sha256.h"
+#include "core/path_utf8.h"
 #include "platform/android_jni.h"
 #include "platform/http_get.h"
+#endif
 
 namespace hailstone::app {
 
 namespace {
-
-std::mutex g_active_updater_mu;
-AndroidUpdater* g_active_updater = nullptr;
 
 bool is_loopback_http(std::string_view url) {
     return url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/") ||
@@ -168,7 +172,9 @@ private:
     std::size_t pos_ = 0;
 };
 
-bool parse_release_metadata(std::string_view json, AndroidReleaseMetadata& out, std::string& error) {
+} // namespace
+
+bool parse_android_release_metadata(std::string_view json, AndroidReleaseMetadata& out, std::string& error) {
     if (json.empty() || json.size() > 65536) {
         error = "release-metadata.json is empty or too large";
         return false;
@@ -213,7 +219,7 @@ bool parse_release_metadata(std::string_view json, AndroidReleaseMetadata& out, 
     return true;
 }
 
-std::optional<std::string> find_sha256_in_sums(std::string_view sums_text, std::string_view target_filename) {
+std::optional<std::string> find_android_sha256_in_sums(std::string_view sums_text, std::string_view target_filename) {
     std::istringstream iss{std::string(sums_text)};
     std::string line;
     while (std::getline(iss, line)) {
@@ -234,22 +240,31 @@ std::optional<std::string> find_sha256_in_sums(std::string_view sums_text, std::
     return std::nullopt;
 }
 
-std::string format_display_version(std::int64_t code,
-                                   const std::string& name,
-                                   const std::string& installed_name) {
+std::string format_android_display_version(std::int64_t code,
+                                           std::string_view name,
+                                           std::string_view installed_name) {
     if (name == installed_name) {
         return std::format("{} (build {})", name, code);
     }
-    return name;
+    return std::string(name);
 }
 
-std::string base_directory_url(const std::string& url) {
-    const auto slash = url.rfind('/');
-    if (slash == std::string::npos) return url;
-    return url.substr(0, slash + 1);
+std::string make_android_skip_key(std::int64_t version_code) {
+    return version_code > 0 ? std::to_string(version_code) : std::string{};
 }
 
-} // namespace
+bool is_android_update_skipped(std::string_view saved_skip,
+                               std::int64_t version_code,
+                               std::string_view version_name) {
+    const std::string trimmed = trim(saved_skip);
+    if (trimmed.empty() || version_code <= 0) return false;
+    if (trimmed == std::to_string(version_code)) return true;
+    if (!version_name.empty()) {
+        if (trimmed == std::format("{} (build {})", version_name, version_code)) return true;
+        if (trimmed == version_name) return true;
+    }
+    return false;
+}
 
 std::string resolve_android_feed_url(std::string_view feed_url_override,
                                      std::string_view repo_override,
@@ -276,6 +291,21 @@ std::string resolve_android_feed_url(std::string_view feed_url_override,
     }
     return std::format("https://github.com/{}/releases/latest/download/release-metadata.json", repo);
 }
+
+#ifdef __ANDROID__
+
+namespace {
+
+std::mutex g_active_updater_mu;
+AndroidUpdater* g_active_updater = nullptr;
+
+std::string base_directory_url(const std::string& url) {
+    const auto slash = url.rfind('/');
+    if (slash == std::string::npos) return url;
+    return url.substr(0, slash + 1);
+}
+
+} // namespace
 
 AndroidUpdater::AndroidUpdater(std::string feed_url,
                                std::string skip_version,
@@ -390,6 +420,9 @@ void AndroidUpdater::skip() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (status_.state == AndroidUpdateState::Available) {
         status_.skipped = true;
+        if (!status_.skip_key.empty()) {
+            skip_version_ = status_.skip_key;
+        }
     }
 }
 
@@ -428,7 +461,7 @@ void AndroidUpdater::run_check() {
 
     AndroidReleaseMetadata meta;
     std::string parse_err;
-    if (!parse_release_metadata(body, meta, parse_err)) {
+    if (!parse_android_release_metadata(body, meta, parse_err)) {
         log::warn("AndroidUpdater: {}", parse_err);
         AndroidUpdateStatus s;
         s.state = AndroidUpdateState::Failed;
@@ -447,17 +480,19 @@ void AndroidUpdater::run_check() {
         return;
     }
 
-    const std::string display_ver = format_display_version(meta.version_code, meta.version_name, installed_name_);
-    const std::string skip_key = std::to_string(meta.version_code);
+    const std::string display_ver = format_android_display_version(meta.version_code, meta.version_name, installed_name_);
+    const std::string skip_key = make_android_skip_key(meta.version_code);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         remote_ = meta;
         status_ = AndroidUpdateStatus{};
         status_.state = AndroidUpdateState::Available;
+        status_.version_code = meta.version_code;
+        status_.skip_key = skip_key;
         status_.version = display_ver;
         status_.notes = meta.release_notes_url;
         status_.has_package = true;
-        status_.skipped = (skip_version_ == skip_key || skip_version_ == meta.version_name);
+        status_.skipped = is_android_update_skipped(skip_version_, meta.version_code, meta.version_name);
     }
     log::info("AndroidUpdater: update available -> {} (build {})", meta.version_name, meta.version_code);
 }
@@ -506,7 +541,7 @@ void AndroidUpdater::run_download() {
         fail("Could not fetch SHA256SUMS: " + sums_res.error);
         return;
     }
-    auto expected_from_sums = find_sha256_in_sums(sums_body, meta.apk_name);
+    auto expected_from_sums = find_android_sha256_in_sums(sums_body, meta.apk_name);
     if (!expected_from_sums.has_value() || *expected_from_sums != meta.sha256) {
         fail("SHA256SUMS mismatch for " + meta.apk_name);
         return;
@@ -580,7 +615,7 @@ void AndroidUpdater::run_download() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        apk_path_ = final_path.string();
+        apk_path_ = path_utf8(final_path);
         status_.state = AndroidUpdateState::Ready;
         status_.version = display_ver;
         status_.done = written;
@@ -591,6 +626,6 @@ void AndroidUpdater::run_download() {
               meta.apk_name, written, actual_sha.substr(0, 12));
 }
 
-} // namespace hailstone::app
-
 #endif
+
+} // namespace hailstone::app

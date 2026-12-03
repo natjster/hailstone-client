@@ -1,37 +1,17 @@
 #pragma once
 
-#ifdef __ANDROID__
-
-#include <atomic>
 #include <cstdint>
-#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+
+#ifdef __ANDROID__
+#include <atomic>
+#include <mutex>
 #include <thread>
+#endif
 
 namespace hailstone::app {
-
-enum class AndroidUpdateState {
-    Idle,
-    Checking,
-    UpToDate,
-    Available,
-    Downloading,
-    Ready,
-    Installing,
-    Failed,
-};
-
-struct AndroidUpdateStatus {
-    AndroidUpdateState state = AndroidUpdateState::Idle;
-    std::string version;
-    std::string notes;
-    std::string error;
-    bool has_package = true;
-    bool skipped = false;
-    std::uint64_t done = 0;
-    std::uint64_t total = 0;
-};
 
 struct AndroidReleaseMetadata {
     std::int64_t version_code = 0;
@@ -50,6 +30,45 @@ std::string resolve_android_feed_url(std::string_view feed_url_override,
                                      std::string_view repo_override,
                                      std::string_view default_repo,
                                      std::string& error);
+
+bool parse_android_release_metadata(std::string_view json,
+                                    AndroidReleaseMetadata& out,
+                                    std::string& error);
+std::optional<std::string> find_android_sha256_in_sums(std::string_view sums_text,
+                                                       std::string_view target_filename);
+std::string format_android_display_version(std::int64_t code,
+                                           std::string_view name,
+                                           std::string_view installed_name);
+std::string make_android_skip_key(std::int64_t version_code);
+bool is_android_update_skipped(std::string_view saved_skip,
+                               std::int64_t version_code,
+                               std::string_view version_name);
+
+#ifdef __ANDROID__
+
+enum class AndroidUpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Ready,
+    Installing,
+    Failed,
+};
+
+struct AndroidUpdateStatus {
+    AndroidUpdateState state = AndroidUpdateState::Idle;
+    std::int64_t version_code = 0;
+    std::string skip_key;
+    std::string version;
+    std::string notes;
+    std::string error;
+    bool has_package = true;
+    bool skipped = false;
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+};
 
 class AndroidUpdater {
 public:
@@ -94,6 +113,6 @@ private:
     std::atomic<bool> busy_{false};
 };
 
-} // namespace hailstone::app
-
 #endif
+
+} // namespace hailstone::app
