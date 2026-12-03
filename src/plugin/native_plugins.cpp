@@ -130,12 +130,40 @@ mq::Value from_c(const HailstoneValue& v) {
 } // namespace
 
 std::string plugin_name(const fs::path& file) {
+#ifdef __ANDROID__
+    if (file.filename() == "bundled.txt") return file.parent_path().filename().string();
+#endif
     std::string stem = file.stem().string();
     if (stem.size() > 3 && stem.compare(0, 3, "lib") == 0) stem.erase(0, 3);
     return stem;
 }
 
 namespace {
+#ifdef __ANDROID__
+bool is_bundled_marker(const fs::path& file) { return file.filename() == "bundled.txt"; }
+
+bool parse_bundled_marker(const fs::path& file, std::string& soname_out, Sha256Digest& hash_out) {
+    auto text = read_file(file);
+    if (!text) return false;
+    std::istringstream iss(*text);
+    std::string line;
+    std::optional<Sha256Digest> parsed_hash;
+    soname_out.clear();
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        std::string_view key(line.data(), sp);
+        std::string_view val(line.data() + sp + 1, line.size() - sp - 1);
+        if (key == "soname") soname_out = std::string(val);
+        else if (key == "sha256") parsed_hash = parse_sha256(val);
+    }
+    if (soname_out.empty() || !parsed_hash) return false;
+    hash_out = *parsed_hash;
+    return true;
+}
+#endif
+
 // The plugin binaries of the directories, in order: those directly in each directory, then those in its
 // subdirectories one level down (a plugin in its own folder, plugins/<name>/<name>.so).
 std::vector<fs::path> plugin_files(const std::vector<fs::path>& dirs) {
@@ -148,9 +176,13 @@ std::vector<fs::path> plugin_files(const std::vector<fs::path>& dirs) {
             else if (e.is_directory(ec)) sub.push_back(e.path());
         }
         std::sort(sub.begin(), sub.end());
-        for (const auto& s : sub)
+        for (const auto& s : sub) {
+#ifdef __ANDROID__
+            if (fs::is_regular_file(s / "bundled.txt", ec)) out.push_back(s / "bundled.txt");
+#endif
             for (const auto& e : fs::directory_iterator(s, ec))
                 if (e.is_regular_file(ec) && e.path().extension() == kExt) out.push_back(e.path());
+        }
     }
     return out;
 }
@@ -3452,8 +3484,19 @@ std::vector<NativePlugins::Info> NativePlugins::list() const {
         // A name found again is shadowed by the first (the server's folder comes first): load would not pick it.
         if (std::any_of(out.begin(), out.end(), [&](const Info& o) { return iequal(o.name, i.name); })) continue;
         i.file = file;
+        std::optional<Sha256Digest> digest;
+#ifdef __ANDROID__
+        if (is_bundled_marker(file)) {
+            std::string soname;
+            Sha256Digest h{};
+            if (parse_bundled_marker(file, soname, h)) digest = h;
+        } else
+#endif
         if (auto bytes = read_file(file)) {
-            Sha256Digest h = sha256(*bytes);
+            digest = sha256(*bytes);
+        }
+        if (digest) {
+            const Sha256Digest& h = *digest;
             i.sha256 = to_hex(h);
             i.caps = impl_->env.policy ? impl_->env.policy->caps(FileKind::Plugin, h, i.name) : 0;
             i.server = impl_->env.policy && impl_->env.policy->server_file(FileKind::Plugin, h);
@@ -3692,9 +3735,23 @@ bool NativePlugins::load_file(std::string_view name_in, std::string* why, Asker 
     auto file = m.file_of(name);
     if (!file) return refuse("no plugin named " + name);
     name = plugin_name(*file);
-    auto bytes = read_file(*file);
-    if (!bytes) return refuse("cannot read " + file->string());
-    Sha256Digest hash = sha256(*bytes);
+    Sha256Digest hash{};
+    std::size_t file_size = 0;
+    std::string bundled_soname;
+    std::optional<std::string> bytes;
+#ifdef __ANDROID__
+    const bool is_bundled = is_bundled_marker(*file);
+    if (is_bundled) {
+        if (!parse_bundled_marker(*file, bundled_soname, hash))
+            return refuse("invalid bundled plugin marker " + file->string());
+    } else
+#endif
+    {
+        bytes = read_file(*file);
+        if (!bytes) return refuse("cannot read " + file->string());
+        hash = sha256(*bytes);
+        file_size = bytes->size();
+    }
     if (!m.env.policy) return refuse("plugins are off");
     std::uint32_t caps = m.env.policy->caps(FileKind::Plugin, hash, name);
     if (caps == 0) return refuse(std::format("{} may not load: {}", name, m.env.policy->refusal(FileKind::Plugin)));
@@ -3708,7 +3765,7 @@ bool NativePlugins::load_file(std::string_view name_in, std::string* why, Asker 
                 return refuse(name + " is not loaded: this server's compiled plugins load only once you allow them, "
                               "and only you can ask for that");
             if (c == Consent::Unasked || asker == Asker::Player) {
-                const bool fresh = m.ask({name, *file, bytes->size(), hash, !m.in_server_dir(*file)});
+                const bool fresh = m.ask({name, *file, file_size, hash, !m.in_server_dir(*file)});
                 return refuse(name + " waits for your answer: this server's compiled plugins load only once you allow them",
                               fresh);
             }
@@ -3721,16 +3778,27 @@ bool NativePlugins::load_file(std::string_view name_in, std::string* why, Asker 
             return refuse(name + " waits: it " + waits, fresh || asker != Asker::Rules);
     }
 
-    // Load a copy of the bytes that were hashed. Never rewritten in place: another Hailstone (a box set's other
-    // windows) may have this very file loaded, and changing its bytes under it crashes it. One with the right bytes
-    // is used as it is; else a new file replaces it in one rename (the loaded one keeps its old inode).
-    std::error_code ec;
-    fs::create_directories(m.env.cache_dir, ec);
-    fs::path copy = m.env.cache_dir / (to_hex(hash).substr(0, 16) + "_" + file->filename().string());
-    auto cached = read_file(copy);
-    if (!cached || sha256(*cached) != hash) {
-        if (!write_file_atomic(copy, std::string_view(bytes->data(), bytes->size())))
-            return refuse("cannot write " + copy.string());
+    fs::path copy;
+    fs::path load_target;
+#ifdef __ANDROID__
+    if (is_bundled) {
+        // W^X-safe Android bundled plugin: load directly by bare SONAME from base.apk!/lib/arm64-v8a/.
+        load_target = fs::path(bundled_soname);
+    } else
+#endif
+    {
+        // Load a copy of the bytes that were hashed. Never rewritten in place: another Hailstone (a box set's other
+        // windows) may have this very file loaded, and changing its bytes under it crashes it. One with the right bytes
+        // is used as it is; else a new file replaces it in one rename (the loaded one keeps its old inode).
+        std::error_code ec;
+        fs::create_directories(m.env.cache_dir, ec);
+        copy = m.env.cache_dir / (to_hex(hash).substr(0, 16) + "_" + file->filename().string());
+        auto cached = read_file(copy);
+        if (!cached || sha256(*cached) != hash) {
+            if (!write_file_atomic(copy, std::string_view(bytes->data(), bytes->size())))
+                return refuse("cannot write " + copy.string());
+        }
+        load_target = copy;
     }
     auto l = std::make_unique<Loaded>();
     Loaded& p = *l;
@@ -3743,10 +3811,12 @@ bool NativePlugins::load_file(std::string_view name_in, std::string* why, Asker 
     p.tlo_caller = m.env.policy->verified_tlo_caller(FileKind::Plugin, hash, p.file);
     if (!may_inherit_tlo_proof(p.tlo_caller)) p.tlo_caller.reset();
     std::string load_error;
-    p.lib = platform::load_library(copy, &load_error);
+    p.lib = platform::load_library(load_target, &load_error);
     if (!p.lib) return refuse(std::format("{} did not load: {}", name, load_error));
-    if (const std::size_t removed = remove_other_copies(copy))
-        log::info("plugin {}: removed {} copies of its earlier builds from the plugin cache", name, removed);
+    if (!copy.empty()) {
+        if (const std::size_t removed = remove_other_copies(copy))
+            log::info("plugin {}: removed {} copies of its earlier builds from the plugin cache", name, removed);
+    }
     auto abi = sdk_symbol<std::uint32_t (*)()>(p.lib, "abi");
     auto set_host = sdk_symbol<void (*)(const PluginHostApi*)>(p.lib, "set_host");
     if (!abi || !set_host) {

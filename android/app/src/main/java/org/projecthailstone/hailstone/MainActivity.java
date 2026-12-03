@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.util.Log;
@@ -26,6 +27,43 @@ public class MainActivity extends SDLActivity {
     private static final String DOWNLOADS_AUTHORITY = "com.android.providers.downloads.documents";
 
     private static volatile MainActivity sInstance;
+    private static final Object sWakeLockLock = new Object();
+    private static PowerManager.WakeLock sPatchWakeLock;
+    private static int sPatchWakeLockCount = 0;
+
+    public static void acquirePatchWakeLock() {
+        synchronized (sWakeLockLock) {
+            final MainActivity activity = sInstance;
+            if (activity == null) return;
+            if (sPatchWakeLock == null) {
+                PowerManager pm = (PowerManager) activity.getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    sPatchWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Hailstone:TriunePatcher");
+                    sPatchWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (sPatchWakeLock != null) {
+                if (sPatchWakeLockCount == 0 && !sPatchWakeLock.isHeld()) {
+                    sPatchWakeLock.acquire(30 * 60 * 1000L);
+                }
+                sPatchWakeLockCount++;
+            }
+        }
+    }
+
+    public static void releasePatchWakeLock() {
+        synchronized (sWakeLockLock) {
+            if (sPatchWakeLockCount > 0) {
+                sPatchWakeLockCount--;
+            }
+            if (sPatchWakeLockCount == 0 && sPatchWakeLock != null && sPatchWakeLock.isHeld()) {
+                try {
+                    sPatchWakeLock.release();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
 
     private long pendingFolderRequestId = 0;
     private String pendingResolvedPath = null;

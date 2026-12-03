@@ -304,6 +304,9 @@ struct ManualAddon {
     std::string name;
     AddonKind kind = AddonKind::Script;
     std::filesystem::path path; // the file, or its folder
+    bool bundled = false;
+    std::string version;
+    std::string description;
 };
 std::vector<ManualAddon> manual_addons(const std::vector<std::filesystem::path>& dirs,
                                        const std::vector<InstalledAddon>& installed);

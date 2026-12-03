@@ -158,6 +158,16 @@ bool extract_android_assets(std::string* error) {
         fs::remove_all(d, rm_ec);
     }
 
+    // For bundled native plugins (plugins/<name>/bundled.txt), refresh only their read-only ui/ tree
+    // and bundled.txt marker while preserving user .ini files and any manually installed plugins/scripts.
+    for (const std::string& rel : files) {
+        if (rel.starts_with("plugins/") && rel.ends_with("/bundled.txt")) {
+            const fs::path plugin_dir = root / fs::path(rel).parent_path();
+            std::error_code rm_ec;
+            fs::remove_all(plugin_dir / "ui", rm_ec);
+        }
+    }
+
     for (const std::string& rel : files) {
         if (rel.find("..") != std::string::npos || (!rel.empty() && rel.front() == '/')) continue;
         if (!copy_asset_to_file(rel, root / fs::path(rel), error)) return false;

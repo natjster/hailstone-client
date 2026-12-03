@@ -648,6 +648,12 @@ local function settingsCard(view, s, bh)
       end)
     end
     texturePack(s)
+    if view.triunePatcher and view.triunePatcher.enabled then
+      detail("Triune Patcher", s, function()
+        if ui.Button("Project Triune Patcher...") then st.panel = "triunepatcher" end
+        P.Faint(view.triunePatcher.channel == "test" and "Test channel" or "Live channel")
+      end)
+    end
     ui.EndTable()
   end
   ui.EndDisabled()
@@ -1636,6 +1642,72 @@ local function aboutPopup(view, s)
   ui.EndPopup()
 end
 
+local TRIUNE_PHASE_LABEL = {
+  idle = "Ready",
+  fetching = "Fetching manifest...",
+  checking = "Checking files...",
+  scanning = "Scanning file integrity...",
+  downloading = "Downloading updates...",
+  deleting = "Applying deletes...",
+  reloading = "Reloading assets...",
+  complete = "Complete",
+  cancelled = "Cancelled",
+  failed = "Failed",
+}
+
+local function triunePatcherCard(view, s)
+  local tp = view.triunePatcher or {}
+  P.Heading("Project Triune Patcher")
+  P.Faint(tp.gameDir or "")
+  ui.Dummy(0, 4 * s)
+
+  local chLabel = tp.channel == "test" and "Test" or "Live"
+  ui.BeginDisabled(tp.running)
+  if ui.BeginCombo("Channel##triunechan", chLabel) then
+    if ui.Selectable("Live", tp.channel ~= "test") then API.pregame.LoginDo("triunePatchChannel", "live") end
+    if ui.Selectable("Test", tp.channel == "test") then API.pregame.LoginDo("triunePatchChannel", "test") end
+    ui.EndCombo()
+  end
+  ui.EndDisabled()
+  ui.Dummy(0, 6 * s)
+
+  local phaseLabel = TRIUNE_PHASE_LABEL[tp.phase] or (tp.phase or "Ready")
+  local frac = 0
+  if tp.phase == "downloading" and (tp.bytesTotal or 0) > 0 then
+    frac = math.min(1, (tp.bytesDone or 0) / tp.bytesTotal)
+  elseif (tp.filesTotal or 0) > 0 then
+    frac = math.min(1, (tp.filesDone or 0) / tp.filesTotal)
+  elseif tp.phase == "complete" then
+    frac = 1
+  end
+  ui.ProgressBar(frac, -1, 0, phaseLabel)
+
+  local statsText = string.format("Files: %d / %d", math.floor(tp.filesDone or 0), math.floor(tp.filesTotal or 0))
+  if (tp.bytesTotal or 0) > 0 then
+    statsText = statsText .. string.format("  ·  %.1f / %.1f MiB", (tp.bytesDone or 0) / 1048576, tp.bytesTotal / 1048576)
+  end
+  P.Faint(statsText)
+  if tp.currentFile and tp.currentFile ~= "" then
+    P.Faint(tp.currentFile)
+  elseif tp.summary and tp.summary ~= "" then
+    P.Status({ text = tp.summary, error = tp.phase == "failed" }, tp.running, s)
+  end
+  ui.Dummy(0, 6 * s)
+
+  ui.BeginDisabled(tp.running or view.busy)
+  if ui.Button("Patch Project Triune") then API.pregame.LoginDo("triunePatchUpdate") end
+  ui.SameLine()
+  if ui.Button("File Integrity Scan") then API.pregame.LoginDo("triunePatchScan") end
+  ui.EndDisabled()
+  ui.SameLine()
+  ui.BeginDisabled(not tp.running)
+  if ui.Button("Cancel") then API.pregame.LoginDo("triunePatchCancel") end
+  ui.EndDisabled()
+
+  P.AlignRight(P.ButtonsWidth(DONE, s))
+  if ui.Button("Done") then st.panel = "settings" end
+end
+
 -- What's new: a panel beside the sign-in card, as the others are, not a popup over it.
 local function notesCard(view, s)
   local a = view.about
@@ -1804,6 +1876,7 @@ local CARDS = {
   settings = { key = "login.settings", draw = settingsCard, w = 480 },
   boxset = { key = "login.boxset", draw = boxSetCard, w = 760 },
   addons = { key = "login.addons", draw = addonsCard, w = 520 },
+  triunepatcher = { key = "login.triunepatcher", draw = triunePatcherCard, w = 520 },
   notes = { key = "login.notes", draw = notesCard, w = 560 },
 }
 local BAR_OPTS = { padX = 12, padY = 8, alpha = 0.82 }

@@ -7,6 +7,7 @@
 #include <exception>
 
 #include "app/updater.h"
+#include "app/triune_patcher.h"
 #include "app/frame_pace.h"
 #include "app/config_save_debounce.h"
 #include "platform/process.h"
@@ -953,6 +954,8 @@ private:
     // The user interface the current server uses from its next login (its profile's, else ui.name).
     std::string wanted_ui_pack() const;
     void update_login();
+    void update_triune_patcher();
+    app::TriunePatcher triune_patcher_;
     // The login server's worlds into server_view_: favourites first, then by name; the picked world stays picked.
     void take_server_list();
     void list_worlds();

@@ -457,6 +457,32 @@ void emit_login(Out& o, const ui::LoginView& v) {
     emit_strings(o, "notes", v.release_notes);
     o.close("about");
     emit_addons(o, v.addons);
+    {
+        const ui::TriunePatcherView& tp = v.triune_patcher;
+        o.table();
+        o.boolean("enabled", tp.enabled);
+        o.str("channel", tp.channel);
+        o.str("mode", tp.mode);
+        o.str("phase", tp.phase);
+        o.boolean("running", tp.running);
+        o.boolean("ok", tp.ok);
+        o.str("gameDir", tp.game_dir);
+        o.str("manifestVersion", tp.manifest_version);
+        o.str("currentFile", tp.current_file);
+        o.str("summary", tp.summary);
+        o.str("error", tp.error);
+        o.number("filesTotal", static_cast<double>(tp.files_total));
+        o.number("filesDone", static_cast<double>(tp.files_done));
+        o.number("filesVerified", static_cast<double>(tp.files_verified));
+        o.number("filesNeedUpdate", static_cast<double>(tp.files_need_update));
+        o.number("filesUpdated", static_cast<double>(tp.files_updated));
+        o.number("filesDeleted", static_cast<double>(tp.files_deleted));
+        o.number("filesSkippedWindows", static_cast<double>(tp.files_skipped_windows));
+        o.number("errors", static_cast<double>(tp.errors));
+        o.number("bytesTotal", static_cast<double>(tp.bytes_total));
+        o.number("bytesDone", static_cast<double>(tp.bytes_done));
+        o.close("triunePatcher");
+    }
     o.boolean("transient", v.transient);
     o.str("version", v.version); // this build (LoginView::version), "" none
     o.boolean("ready", login_ready(v));
@@ -1075,6 +1101,25 @@ int LoginDo(lua_State* L) {
         if (ok) action = A::OpenAssets;
     } else if (what.starts_with("box")) {
         ok = picked && box_do(L, v, what, action);
+    } else if (what == "triunePatchCheck") {
+        ok = v.triune_patcher.enabled && !v.triune_patcher.running && !v.busy;
+        if (ok) action = A::TriunePatchCheck;
+    } else if (what == "triunePatchUpdate") {
+        ok = v.triune_patcher.enabled && !v.triune_patcher.running && !v.busy;
+        if (ok) action = A::TriunePatchUpdate;
+    } else if (what == "triunePatchScan") {
+        ok = v.triune_patcher.enabled && !v.triune_patcher.running && !v.busy;
+        if (ok) action = A::TriunePatchScan;
+    } else if (what == "triunePatchCancel") {
+        ok = v.triune_patcher.enabled && v.triune_patcher.running;
+        if (ok) action = A::TriunePatchCancel;
+    } else if (what == "triunePatchChannel") {
+        ok = v.triune_patcher.enabled && !v.triune_patcher.running;
+        if (ok) {
+            const std::string ch = luaL_optstring(L, 2, "live");
+            v.triune_patcher.channel = (ch == "test") ? "test" : "live";
+            action = A::TriunePatchChannel;
+        }
     } else if (what == "forget") {
         ok = account_named(v, luaL_checkstring(L, 2)) != nullptr;
         if (ok) {

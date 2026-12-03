@@ -8,6 +8,24 @@ def repoRoot = rootProject.projectDir.parentFile
 def sdlJavaDir = layout.buildDirectory.dir("generated/sdl3_java").get().asFile
 def shaderStageDir = layout.buildDirectory.dir("generated/hailstone_shaders").get().asFile
 def assetStageDir = layout.buildDirectory.dir("generated/hailstone_assets").get().asFile
+def triuneJniStageDir = layout.buildDirectory.dir("generated/triune_jnilibs").get().asFile
+def bundleTriune = (project.findProperty('hailstoneBundleTriune') ?: 'true').toString().toBoolean()
+def nmsSourceDir = new File(repoRoot.parentFile, 'hailstone-nms')
+def hasNmsPlugin = bundleTriune && new File(nmsSourceDir, 'nms_plugin.cpp').isFile()
+def triuneZipProp = project.findProperty('hailstoneTriuneZip')?.toString() ?: ''
+def triuneSoProp = project.findProperty('hailstoneTriuneSo')?.toString() ?: ''
+def triuneUiProp = project.findProperty('hailstoneTriuneUiDir')?.toString() ?: ''
+def dropinDir = new File(repoRoot, 'android/triune-dropin')
+
+def sha256Hex = { File f ->
+    def d = MessageDigest.getInstance('SHA-256')
+    f.withInputStream { is ->
+        byte[] buf = new byte[8192]
+        int n
+        while ((n = is.read(buf)) > 0) d.update(buf, 0, n)
+    }
+    return d.digest().collect { String.format('%02x', it) }.join('')
+}
 
 android {
     namespace 'org.projecthailstone.hailstone'
@@ -28,7 +46,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                targets 'main'
+                targets(*(hasNmsPlugin ? ['main', 'hs_nms'] : ['main']))
                 arguments '-DANDROID_STL=c++_shared',
                           '-DANDROID_PLATFORM=android-33',
                           '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
@@ -36,6 +54,8 @@ android {
                           '-DHAILSTONE_BROWSER=OFF',
                           '-DHAILSTONE_ACTORS_ZMQ=OFF',
                           '-DHAILSTONE_M2=OFF',
+                          "-DHAILSTONE_ANDROID_BUNDLE_TRIUNE=${bundleTriune ? 'ON' : 'OFF'}",
+                          "-DHAILSTONE_ANDROID_NMS_SRC=${nmsSourceDir.absolutePath.replace('\\', '/')}",
                           "-DHAILSTONE_ANDROID_SDL_JAVA_DIR=${sdlJavaDir.absolutePath.replace('\\', '/')}",
                           "-DHAILSTONE_ANDROID_SHADER_STAGE_DIR=${shaderStageDir.absolutePath.replace('\\', '/')}"
             }
@@ -75,6 +95,7 @@ android {
         main {
             java.srcDirs += [sdlJavaDir]
             assets.srcDirs += [assetStageDir]
+            jniLibs.srcDirs += [triuneJniStageDir]
         }
     }
 
@@ -96,8 +117,45 @@ android.applicationVariants.configureEach { variant ->
         })
     }
 
+    def stageTriuneDropinTask = tasks.register("stageTriuneDropin${variantCap}") {
+        doLast {
+            delete(triuneJniStageDir)
+            if (!bundleTriune) return
+            File soFile = null
+            if (triuneZipProp && new File(triuneZipProp).isFile()) {
+                def tmpExtract = layout.buildDirectory.dir("generated/triune_zip_extract").get().asFile
+                delete(tmpExtract)
+                copy {
+                    from(zipTree(new File(triuneZipProp)))
+                    into(tmpExtract)
+                }
+                def found = fileTree(tmpExtract) { include '**/libhs_projecttriune.so', '**/projecttriune.so' }.files
+                if (!found.isEmpty()) soFile = found.first()
+            } else if (triuneSoProp && new File(triuneSoProp).isFile()) {
+                soFile = new File(triuneSoProp)
+            } else if (new File(dropinDir, 'libhs_projecttriune.so').isFile()) {
+                soFile = new File(dropinDir, 'libhs_projecttriune.so')
+            }
+            if (soFile != null) {
+                def armDir = new File(triuneJniStageDir, 'arm64-v8a')
+                armDir.mkdirs()
+                copy {
+                    from(soFile)
+                    into(armDir)
+                    rename { 'libhs_projecttriune.so' }
+                }
+                logger.lifecycle("Staged drop-in Project Triune native plugin: ${soFile}")
+            }
+        }
+    }
+
+    variant.preBuildProvider.configure {
+        dependsOn(stageTriuneDropinTask)
+    }
+
     def stageTask = tasks.register("stageHailstone${variantCap}Assets") {
         dependsOn(tasks.matching { it.name == "externalNativeBuild${variantCap}" })
+        dependsOn(stageTriuneDropinTask)
         doLast {
             if (!shaderStageDir.exists() || shaderStageDir.listFiles()?.length == 0) {
                 throw new GradleException("Compiled SPIR-V shaders not found in ${shaderStageDir}")
@@ -134,6 +192,73 @@ android.applicationVariants.configureEach { variant ->
                     from(changelog)
                     into(assetStageDir)
                 }
+            }
+
+            if (hasNmsPlugin) {
+                def builtNms = fileTree(layout.buildDirectory.dir("intermediates/cxx").get().asFile) {
+                    include "**/arm64-v8a/libhs_nms.so"
+                }.files.find { it.absolutePath.toLowerCase().contains(variant.buildType.name.toLowerCase()) }
+                    ?: fileTree(layout.buildDirectory.dir("intermediates/cxx").get().asFile) {
+                        include "**/arm64-v8a/libhs_nms.so"
+                    }.files.first()
+                def nmsPluginDir = new File(assetStageDir, 'plugins/nms')
+                nmsPluginDir.mkdirs()
+                def nmsUiSrc = new File(nmsSourceDir, 'ui')
+                if (nmsUiSrc.isDirectory()) {
+                    copy {
+                        from(nmsUiSrc)
+                        into(new File(nmsPluginDir, 'ui'))
+                    }
+                }
+                def nmsSha = sha256Hex(builtNms)
+                new File(nmsPluginDir, 'bundled.txt').withWriter('UTF-8') { w ->
+                    w.write("name nms\n")
+                    w.write("soname libhs_nms.so\n")
+                    w.write("sha256 ${nmsSha}\n")
+                    w.write("version 1.0.0\n")
+                    w.write("description NMS server plugin (open-source fallback)\n")
+                }
+                logger.lifecycle("Staged bundled plugin nms (sha256=${nmsSha.substring(0, 12)}...)")
+            }
+
+            def stagedTriuneSo = new File(triuneJniStageDir, 'arm64-v8a/libhs_projecttriune.so')
+            if (bundleTriune && stagedTriuneSo.isFile()) {
+                def ptPluginDir = new File(assetStageDir, 'plugins/projecttriune')
+                ptPluginDir.mkdirs()
+                File ptUiSrc = null
+                if (triuneZipProp && new File(triuneZipProp).isFile()) {
+                    def tmpExtract = layout.buildDirectory.dir("generated/triune_zip_extract").get().asFile
+                    def uiCandidates = fileTree(tmpExtract) { include '**/ui/**' }.files
+                    if (!uiCandidates.isEmpty()) {
+                        def first = uiCandidates.first().toPath()
+                        for (int i = 0; i < first.nameCount; i++) {
+                            if (first.getName(i).toString() == 'ui') {
+                                ptUiSrc = first.subpath(0, i + 1).toFile()
+                                if (!ptUiSrc.isAbsolute()) ptUiSrc = new File('/', ptUiSrc.path)
+                                break
+                            }
+                        }
+                    }
+                } else if (triuneUiProp && new File(triuneUiProp).isDirectory()) {
+                    ptUiSrc = new File(triuneUiProp)
+                } else if (new File(dropinDir, 'ui').isDirectory()) {
+                    ptUiSrc = new File(dropinDir, 'ui')
+                }
+                if (ptUiSrc != null && ptUiSrc.isDirectory()) {
+                    copy {
+                        from(ptUiSrc)
+                        into(new File(ptPluginDir, 'ui'))
+                    }
+                }
+                def ptSha = sha256Hex(stagedTriuneSo)
+                new File(ptPluginDir, 'bundled.txt').withWriter('UTF-8') { w ->
+                    w.write("name projecttriune\n")
+                    w.write("soname libhs_projecttriune.so\n")
+                    w.write("sha256 ${ptSha}\n")
+                    w.write("version 1.1.5\n")
+                    w.write("description Project Triune server plugin\n")
+                }
+                logger.lifecycle("Staged bundled plugin projecttriune (sha256=${ptSha.substring(0, 12)}...)")
             }
 
             def allFiles = []

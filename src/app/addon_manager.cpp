@@ -1174,11 +1174,13 @@ std::vector<ServerAddon> server_addons(const fs::path& profile_dir) {
 std::vector<ManualAddon> manual_addons(const std::vector<fs::path>& dirs, const std::vector<InstalledAddon>& installed) {
     std::vector<ManualAddon> out;
     std::set<std::string> seen;
-    auto add = [&](std::string name, AddonKind kind, const fs::path& path) {
+    auto add = [&](std::string name, AddonKind kind, const fs::path& path, bool bundled = false,
+                   std::string version = {}, std::string description = {}) {
         if (name.empty()) return;
         for (const auto& a : installed)
             if (a.kind == kind && iequal(a.name, name)) return;
-        if (seen.insert(std::string(addon_kind_word(kind)) + ":" + lower(name)).second) out.push_back({name, kind, path});
+        if (seen.insert(std::string(addon_kind_word(kind)) + ":" + lower(name)).second)
+            out.push_back({name, kind, path, bundled, std::move(version), std::move(description)});
     };
     const std::string lib = std::string(plugin_extension(update_platform()));
     auto is_lib = [&](const fs::path& p) { return !lib.empty() && lower(p.extension().string()) == lib; };
@@ -1201,6 +1203,25 @@ std::vector<ManualAddon> manual_addons(const std::vector<fs::path>& dirs, const 
             if (e.is_regular_file(ec) && is_lib(e.path())) {
                 add(plugin::plugin_name(e.path()), AddonKind::Plugin, e.path());
             } else if (e.is_directory(ec)) {
+#ifdef __ANDROID__
+                const fs::path marker = e.path() / "bundled.txt";
+                if (fs::is_regular_file(marker, ec)) {
+                    std::ifstream in(marker, std::ios::binary);
+                    std::string line, b_name, b_ver, b_desc;
+                    while (std::getline(in, line)) {
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        auto sp = line.find(' ');
+                        if (sp == std::string::npos) continue;
+                        std::string_view k(line.data(), sp);
+                        std::string v = line.substr(sp + 1);
+                        if (k == "name") b_name = std::move(v);
+                        else if (k == "version") b_ver = std::move(v);
+                        else if (k == "description") b_desc = std::move(v);
+                    }
+                    if (b_name.empty()) b_name = e.path().filename().string();
+                    add(b_name, AddonKind::Plugin, e.path(), true, std::move(b_ver), std::move(b_desc));
+                }
+#endif
                 for (const auto& f : fs::directory_iterator(e.path(), ec))
                     if (f.is_regular_file(ec) && is_lib(f.path())) add(plugin::plugin_name(f.path()), AddonKind::Plugin, e.path());
             }

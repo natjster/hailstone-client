@@ -63,6 +63,8 @@ struct CredentialsClasses {
 struct ActivityClasses {
     jclass cls = nullptr;
     jmethodID open_folder_picker = nullptr;
+    jmethodID acquire_patch_wake_lock = nullptr;
+    jmethodID release_patch_wake_lock = nullptr;
 };
 
 // Cached global class/method handles populated in JNI_OnLoad (on the app ClassLoader thread).

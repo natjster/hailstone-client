@@ -568,7 +568,10 @@ void ClientApp::update_addons() {
         r.name = m.name;
         r.kind = std::string(addon_kind_word(m.kind));
         r.group = "manual";
-        r.note = server_note(m.kind, m.name, 0);
+        r.version = m.version;
+        r.description = m.description;
+        r.note = m.bundled ? std::string("Bundled in APK. ") + server_note(m.kind, m.name, 0) : server_note(m.kind, m.name, 0);
+        r.can_remove = false;
         r.folder = path_text(m.path);
         v.rows.push_back(std::move(r));
     }

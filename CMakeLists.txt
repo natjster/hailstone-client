@@ -63,6 +63,10 @@ endif()
 option(HAILSTONE_BUILD_TESTS "Build unit tests" ${HAILSTONE_BUILD_TESTS_DEFAULT})
 option(HAILSTONE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 option(HAILSTONE_LIBFUZZER "Build libFuzzer targets (needs Clang; turns on HAILSTONE_SANITIZE)" OFF)
+option(HAILSTONE_ANDROID_BUNDLE_TRIUNE "Bundle Android native server plugins and Triune patcher" OFF)
+set(HAILSTONE_ANDROID_TRIUNE_SRC "" CACHE PATH "Path to hailstone-projecttriune source for Android build")
+set(HAILSTONE_ANDROID_TRIUNE_SO "" CACHE FILEPATH "Path to prebuilt android-arm64 libhs_projecttriune.so")
+set(HAILSTONE_ANDROID_NMS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../hailstone-nms" CACHE PATH "Path to hailstone-nms source for Android build")
 if(HAILSTONE_LIBFUZZER)
   set(HAILSTONE_SANITIZE ON)
 endif()
@@ -165,6 +169,8 @@ add_library(hailstone_engine STATIC
   src/core/binary_header.cpp
   src/core/sha1.cpp
   src/core/sha256.cpp
+  src/core/md5.cpp
+  src/app/triune_patcher.cpp
     src/core/binary_measurement.cpp
   src/core/shared_file_cache.cpp
   src/core/worker_pool.cpp
@@ -1031,6 +1037,33 @@ if(ANDROID)
   add_library(main SHARED ${HAILSTONE_CLIENT_SOURCES})
   target_compile_options(main PRIVATE ${HAILSTONE_WARNINGS})
   target_link_libraries(main PRIVATE hailstone_engine)
+  if(HAILSTONE_ANDROID_BUNDLE_TRIUNE)
+    target_compile_definitions(hailstone_engine PUBLIC HAILSTONE_TRIUNE_PATCHER=1)
+    if(EXISTS "${HAILSTONE_ANDROID_NMS_SRC}/nms_plugin.cpp")
+      set(_hs_nms_sources
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_plugin.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_labels.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_ui.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_rules.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_packets.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_loot.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_vault.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_waypoints.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_ini.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_options.cpp"
+        "${HAILSTONE_ANDROID_NMS_SRC}/nms_petcmd.cpp"
+      )
+      add_library(hs_nms SHARED ${_hs_nms_sources})
+      target_include_directories(hs_nms PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/sdk")
+      target_compile_features(hs_nms PRIVATE cxx_std_20)
+      target_compile_options(hs_nms PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Wno-missing-field-initializers)
+      set_target_properties(hs_nms PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+      target_link_options(hs_nms PRIVATE "-Wl,-z,max-page-size=16384")
+    endif()
+    if(NOT HAILSTONE_ANDROID_TRIUNE_SRC STREQUAL "" AND EXISTS "${HAILSTONE_ANDROID_TRIUNE_SRC}/CMakeLists.txt")
+      add_subdirectory("${HAILSTONE_ANDROID_TRIUNE_SRC}" android_projecttriune)
+    endif()
+  endif()
   if(DEFINED HAILSTONE_ANDROID_SHADER_STAGE_DIR AND NOT HAILSTONE_ANDROID_SHADER_STAGE_DIR STREQUAL "")
     add_custom_command(TARGET hailstone_shaders POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "${HAILSTONE_ANDROID_SHADER_STAGE_DIR}"

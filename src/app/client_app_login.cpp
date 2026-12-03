@@ -297,6 +297,30 @@ void ClientApp::login_action(ui::LoginAction action) {
     case ui::LoginAction::AddonStoreLook:
         addons_login_action(action);
         break;
+    case ui::LoginAction::TriunePatchCheck:
+    case ui::LoginAction::TriunePatchUpdate:
+    case ui::LoginAction::TriunePatchScan: {
+        const auto mode = (action == ui::LoginAction::TriunePatchCheck)
+                              ? app::TriunePatchMode::Check
+                              : (action == ui::LoginAction::TriunePatchScan ? app::TriunePatchMode::Scan
+                                                                            : app::TriunePatchMode::Update);
+        const auto ch = (login_view_.triune_patcher.channel == "test") ? app::TriuneChannel::Test
+                                                                       : app::TriuneChannel::Live;
+        const std::filesystem::path gdir =
+            game_.roots().empty() ? ui::selected_assets_dir(login_view_) : game_.roots().front();
+        triune_patcher_.start(mode, ch, gdir, platform::data_dir());
+        update_triune_patcher();
+        break;
+    }
+    case ui::LoginAction::TriunePatchCancel:
+        triune_patcher_.cancel();
+        update_triune_patcher();
+        break;
+    case ui::LoginAction::TriunePatchChannel:
+        triune_patcher_.set_channel(login_view_.triune_patcher.channel == "test" ? app::TriuneChannel::Test
+                                                                                  : app::TriuneChannel::Live);
+        update_triune_patcher();
+        break;
     default:
         break;
     }
@@ -669,6 +693,59 @@ void ClientApp::leave_character() {
     use_character_settings({}); // hailstone.ini's settings again
     ui_host_.drop_session_dialogs();
     pre_game_failed_ = false;
+}
+
+void ClientApp::update_triune_patcher() {
+    if (triune_patcher_.take_completed_reload()) {
+        triune_patcher_.mark_reloading();
+        game_.rescan();
+        reload_server_files(true);
+        triune_patcher_.mark_reload_done();
+    }
+    const app::TriunePatchProgress s = triune_patcher_.snapshot();
+    ui::TriunePatcherView& v = login_view_.triune_patcher;
+#ifdef HAILSTONE_TRIUNE_PATCHER
+    v.enabled = true;
+#else
+    v.enabled = false;
+#endif
+    v.channel = (s.channel == app::TriuneChannel::Test) ? "test" : "live";
+    v.mode = (s.mode == app::TriunePatchMode::Check)
+                 ? "check"
+                 : (s.mode == app::TriunePatchMode::Scan ? "scan" : "update");
+    switch (s.phase) {
+    case app::TriunePatchPhase::Idle: v.phase = "idle"; break;
+    case app::TriunePatchPhase::FetchingManifest: v.phase = "fetching"; break;
+    case app::TriunePatchPhase::CheckingFiles: v.phase = "checking"; break;
+    case app::TriunePatchPhase::ScanningIntegrity: v.phase = "scanning"; break;
+    case app::TriunePatchPhase::Downloading: v.phase = "downloading"; break;
+    case app::TriunePatchPhase::ApplyingDeletes: v.phase = "deleting"; break;
+    case app::TriunePatchPhase::ReloadingAssets: v.phase = "reloading"; break;
+    case app::TriunePatchPhase::Complete: v.phase = "complete"; break;
+    case app::TriunePatchPhase::Cancelled: v.phase = "cancelled"; break;
+    case app::TriunePatchPhase::Failed: v.phase = "failed"; break;
+    }
+    v.running = s.running;
+    v.ok = s.ok;
+    if (!game_.roots().empty()) {
+        v.game_dir = game_.roots().front().string();
+    } else {
+        v.game_dir = ui::selected_assets_dir(login_view_).string();
+    }
+    v.manifest_version = s.manifest_version;
+    v.current_file = s.current_file;
+    v.summary = s.summary;
+    v.error = s.error;
+    v.files_total = s.files_total;
+    v.files_done = s.files_done;
+    v.files_verified = s.files_verified;
+    v.files_need_update = s.files_need_update;
+    v.files_updated = s.files_updated;
+    v.files_deleted = s.files_deleted;
+    v.files_skipped_windows = s.files_skipped_windows;
+    v.errors = s.errors;
+    v.bytes_total = s.bytes_total;
+    v.bytes_done = s.bytes_done;
 }
 
 void ClientApp::update_login() {

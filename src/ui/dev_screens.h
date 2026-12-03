@@ -218,6 +218,30 @@ struct BoxLaunchView {
 // What the launch's buttons ask (hs.BoxLaunchDo); the row is UiHost::box_launch_index.
 enum class BoxLaunchAction { None, Focus, Relaunch, Skip, Close, Stop, CloseAll, Clear };
 
+struct TriunePatcherView {
+    bool enabled = false;
+    std::string channel = "live";
+    std::string mode = "update";
+    std::string phase = "idle";
+    bool running = false;
+    bool ok = false;
+    std::string game_dir;
+    std::string manifest_version;
+    std::string current_file;
+    std::string summary;
+    std::string error;
+    std::uint64_t files_total = 0;
+    std::uint64_t files_done = 0;
+    std::uint64_t files_verified = 0;
+    std::uint64_t files_need_update = 0;
+    std::uint64_t files_updated = 0;
+    std::uint64_t files_deleted = 0;
+    std::uint64_t files_skipped_windows = 0;
+    std::uint64_t errors = 0;
+    std::uint64_t bytes_total = 0;
+    std::uint64_t bytes_done = 0;
+};
+
 // The fields are the picked saved server's (core/server_profile.h), as the player edits them; Save or Login
 // writes them back to its servers/<id>/server.ini.
 struct LoginView {
@@ -277,6 +301,7 @@ struct LoginView {
     BoxSetsView box; // the picked server's box sets
     // Whether a launch is running from this window (BoxLaunchView): a second one cannot start meanwhile.
     bool box_launching = false;
+    TriunePatcherView triune_patcher;
 };
 
 // Save, Delete (asked again first) and OpenAssets are for the picked server; picking another and New are done
@@ -303,7 +328,8 @@ enum class LoginAction {
     AddonInspect, AddonInstall, AddonCancel, AddonUpdate, AddonRemove, AddonAuto, AddonFolder, AddonPage, AddonCheck,
     AddonRevoke, AddonAskAgain, AddonSuggestLook, AddonSuggestLater, AddonSuggestNever, AddonBrowse, AddonStoreLook,
     AddonStart, ResumeToken, AddonEnabled,
-    BoxSetsChanged, BoxPlay, BoxCopy, BoxCopyUndo, BoxPasswords
+    BoxSetsChanged, BoxPlay, BoxCopy, BoxCopyUndo, BoxPasswords,
+    TriunePatchCheck, TriunePatchUpdate, TriunePatchScan, TriunePatchCancel, TriunePatchChannel
 };
 
 // A row of the login screen's Characters list: a character one of the server's accounts was seen to have.

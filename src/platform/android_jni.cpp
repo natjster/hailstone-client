@@ -59,10 +59,12 @@ void cache_classes(JNIEnv* env) {
         g_credentials.erase = find_method(env, cls, "erase", "(Landroid/content/Context;[B[B)Ljava/lang/String;", true);
     }
 
-    // MainActivity SAF folder picker hook (optional until compiled into APK)
+    // MainActivity SAF folder picker & patch wakelock hooks (optional until compiled into APK)
     if (jclass cls = find_global_class(env, "org/projecthailstone/hailstone/MainActivity")) {
         g_activity.cls = cls;
         g_activity.open_folder_picker = find_method(env, cls, "openFolderPicker", "(JLjava/lang/String;)Z", true);
+        g_activity.acquire_patch_wake_lock = find_method(env, cls, "acquirePatchWakeLock", "()V", true);
+        g_activity.release_patch_wake_lock = find_method(env, cls, "releasePatchWakeLock", "()V", true);
     }
 
     __android_log_print(ANDROID_LOG_INFO, "HailstoneJNI",
@@ -197,6 +199,26 @@ std::string take_java_exception(JNIEnv* env) {
 }
 
 } // namespace hailstone::platform::android_jni
+
+namespace hailstone::platform {
+
+void acquire_patch_wake_lock() {
+    android_jni::ScopedJniEnv jni;
+    const auto& act = android_jni::activity_classes();
+    if (!jni || !act.cls || !act.acquire_patch_wake_lock) return;
+    jni.get()->CallStaticVoidMethod(act.cls, act.acquire_patch_wake_lock);
+    if (jni.get()->ExceptionCheck()) jni.get()->ExceptionClear();
+}
+
+void release_patch_wake_lock() {
+    android_jni::ScopedJniEnv jni;
+    const auto& act = android_jni::activity_classes();
+    if (!jni || !act.cls || !act.release_patch_wake_lock) return;
+    jni.get()->CallStaticVoidMethod(act.cls, act.release_patch_wake_lock);
+    if (jni.get()->ExceptionCheck()) jni.get()->ExceptionClear();
+}
+
+} // namespace hailstone::platform
 
 extern "C" JNIEXPORT __attribute__((visibility("default"))) jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (!vm) return JNI_ERR;

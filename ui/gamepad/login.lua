@@ -675,6 +675,20 @@ local function setupPage(v, x0, y, x1, w)
   return y + rh
 end
 
+local function isTriuneServer(v)
+  local host = (v.host or ""):lower()
+  local name = (v.name or ""):lower()
+  return host:find("eq%-emulator%.com", 1, false) ~= nil or name:find("triune", 1, true) ~= nil
+end
+
+local function triunePatcherStatus(tp)
+  if not tp then return "Unavailable" end
+  local ch = tp.channel == "test" and "Test" or "Live"
+  if tp.running then return ch .. "  ·  " .. (tp.phase or "Running") end
+  if tp.summary and tp.summary ~= "" then return ch .. "  ·  " .. tp.summary end
+  return ch .. "  ·  Ready"
+end
+
 local function serverPage(v, x0, y, x1, w)
   local rh, gap = px(ROW_H), px(GAP)
   local busy = v.busy
@@ -718,6 +732,18 @@ local function serverPage(v, x0, y, x1, w)
   if P.button(F, "##back", "Back", bw, px(72), { glyph = "b", align = 0.5 }) then
     st.page = "main"
     F:want("##settings")
+  end
+  local tp = v.triunePatcher
+  if tp and tp.enabled and isTriuneServer(v) then
+    y = y + px(72) + gap
+    P.at(x0, y)
+    if P.field(F, "##triuneserver", "Project Triune Patcher", triunePatcherStatus(tp), w, px(76),
+          { chevron = true, note = "Patch or verify EverQuest_RoF2 files for Project Triune", disabled = busy }) then
+      st.page = "triunepatcher"
+      st.triuneBack = "server"
+      F:want("##triunepatch")
+    end
+    return y + px(76)
   end
   return y + px(72)
 end
@@ -964,6 +990,18 @@ local function morePage(v, x0, y, x1, w)
     openGameFolders(v)
   end
   y = y + px(76) + gap
+
+  local tp = v.triunePatcher
+  if tp and tp.enabled then
+    P.at(x0, y)
+    if P.field(F, "##triunepatcher", "Project Triune Patcher", triunePatcherStatus(tp), w, px(76),
+          { chevron = true, note = "Patch & verify EverQuest_RoF2 (live/test)", disabled = busy }) then
+      st.page = "triunepatcher"
+      st.triuneBack = "more"
+      F:want("##triunepatch")
+    end
+    y = y + px(76) + gap
+  end
 
   -- the texture pack (hs.Option "texture_pack", display.texture_folder; the Options page's row too): Off, then each
   -- folder of Hailstone's textures/, such as a pack Hailstone Texture Studio built. Read at the next start.
@@ -1248,6 +1286,95 @@ local function addonsPage(v, x0, y, x1, w)
   return y + px(64)
 end
 
+local TRIUNE_PHASE_LABEL = {
+  idle = "Ready",
+  fetching = "Fetching manifest...",
+  checking = "Checking files...",
+  scanning = "Scanning file integrity...",
+  downloading = "Downloading updates...",
+  deleting = "Applying deletes...",
+  reloading = "Reloading assets...",
+  complete = "Complete",
+  cancelled = "Cancelled",
+  failed = "Failed",
+}
+
+local function triunePatcherPage(v, x0, y, x1, w)
+  local tp = v.triunePatcher or {}
+  local gap = px(GAP)
+  local chLabel = tp.channel == "test" and "Test" or "Live"
+  y = heading("Project Triune Patcher", x0, y, w)
+
+  P.at(x0, y)
+  if P.field(F, "##triunedir", "Game folder", fitStart(tp.gameDir or "", w - px(260)), w, px(68),
+        { disabled = true, note = "PTPatcher target (EverQuest_RoF2)" }) then
+  end
+  y = y + px(68) + gap
+
+  P.at(x0, y)
+  if P.field(F, "##triunechan", "Channel", chLabel, w, px(72),
+        { chevron = true, disabled = tp.running, note = "Press A to switch between Live and Test" }) then
+    API.pregame.LoginDo("triunePatchChannel", tp.channel == "test" and "live" or "test")
+  end
+  y = y + px(72) + gap
+
+  local phaseLabel = TRIUNE_PHASE_LABEL[tp.phase] or (tp.phase or "Ready")
+  local frac = 0
+  if tp.phase == "downloading" and (tp.bytesTotal or 0) > 0 then
+    frac = math.min(1, (tp.bytesDone or 0) / tp.bytesTotal)
+  elseif (tp.filesTotal or 0) > 0 then
+    frac = math.min(1, (tp.filesDone or 0) / tp.filesTotal)
+  elseif tp.phase == "complete" then
+    frac = 1
+  end
+
+  local statsText = string.format("Files: %d / %d", math.floor(tp.filesDone or 0), math.floor(tp.filesTotal or 0))
+  if (tp.bytesTotal or 0) > 0 then
+    statsText = statsText .. string.format("   ·   %.1f / %.1f MiB", (tp.bytesDone or 0) / 1048576, tp.bytesTotal / 1048576)
+  end
+  local curText = (tp.currentFile and tp.currentFile ~= "") and fitStart(tp.currentFile, w - px(40)) or (tp.summary or "")
+
+  P.at(x0, y)
+  ui.SetNextItemWidth(w)
+  ui.ProgressBar(frac, w, px(26), phaseLabel)
+  y = y + px(26) + px(8)
+
+  T.font(18)
+  T.text(x0, y, T.fit(statsText, w), C.dim)
+  y = y + px(24)
+  if curText ~= "" then
+    T.text(x0, y, T.fit(curText, w), tp.phase == "failed" and C.bad or C.faint)
+    y = y + px(24)
+  end
+  T.unfont()
+  y = y + gap
+
+  local bw = (w - gap) / 2
+  P.at(x0, y)
+  if P.button(F, "##triunepatch", "Patch Project Triune", bw, px(72),
+        { primary = not tp.running, disabled = tp.running or v.busy, align = 0.5 }) then
+    API.pregame.LoginDo("triunePatchUpdate")
+  end
+  ui.SameLine(0, gap)
+  if P.button(F, "##triunescan", "File Integrity Scan", bw, px(72),
+        { disabled = tp.running or v.busy, align = 0.5 }) then
+    API.pregame.LoginDo("triunePatchScan")
+  end
+  y = y + px(72) + gap
+
+  P.at(x0, y)
+  if P.button(F, "##triunecancel", "Cancel", bw, px(72), { disabled = not tp.running, align = 0.5 }) then
+    API.pregame.LoginDo("triunePatchCancel")
+  end
+  ui.SameLine(0, gap)
+  if P.button(F, "##back", "Back", bw, px(72), { glyph = "b", align = 0.5 }) then
+    local back = st.triuneBack or "more"
+    st.page = back
+    F:want(back == "server" and "##triuneserver" or "##triunepatcher")
+  end
+  return y + px(72)
+end
+
 -- ---------------------------------------------------------------- what's new
 -- This release's part of CHANGELOG.md (view.about.notes): its entries, each on a row; A shows one whole.
 local function notesPage(v, x0, y, x1, w)
@@ -1439,6 +1566,12 @@ local function shortcuts(v)
       API.pregame.LoginSet("addonsOpen", false)
       F:want("##addons")
     end
+  elseif st.page == "triunepatcher" then
+    if P.press("b") or (keys and ui.IsKeyPressed(ui.Key.Escape)) then
+      local back = st.triuneBack or "more"
+      st.page = back
+      F:want(back == "server" and "##triuneserver" or "##triunepatcher")
+    end
   elseif st.page == "notes" then
     if P.press("b") or (keys and ui.IsKeyPressed(ui.Key.Escape)) then
       if st.note then
@@ -1511,6 +1644,7 @@ ui.window(NAME, function()
     T.unfont()
     local sub = st.page == "server" and ("Server settings  ·  " .. serverName(v))
       or st.page == "more" and "More options" or st.page == "addons" and "Add-ons"
+      or st.page == "triunepatcher" and "Project Triune Patcher"
       or st.page == "notes" and "What's new" or st.page == "boxset" and "Box sets"
       or st.page == "boxlaunch" and "Box set playing"
       or st.page == "setup" and ("Welcome  ·  step " .. st.setupStep .. " of 3")
@@ -1538,6 +1672,8 @@ ui.window(NAME, function()
       bottom = morePage(v, x0, y, x1, w)
     elseif st.page == "addons" then
       bottom = addonsPage(v, x0, y, x1, w)
+    elseif st.page == "triunepatcher" then
+      bottom = triunePatcherPage(v, x0, y, x1, w)
     elseif st.page == "notes" then
       bottom = notesPage(v, x0, y, x1, w)
     elseif st.page == "account" then
