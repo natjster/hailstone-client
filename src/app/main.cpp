@@ -1317,8 +1317,10 @@ int main(int argc, char** argv) {
         // --gpu-timing: each pass's GPU time summed over the timed frames read back, in the order first seen.
         std::vector<std::pair<const char*, double>> gpu_totals;
         std::uint64_t gpu_serial = vk.gpu_sections_serial(), gpu_frames = 0;
+#ifdef __ANDROID__
         double cpu_work_ms_sum = 0.0;
         std::uint64_t cpu_work_frames = 0;
+#endif
         app::FrameBench bench(opts.bench_frames, opts.bench_settle < 0.0 ? 2.0 : opts.bench_settle);
         auto emit_gpu_summary = [&] {
             if (gpu_frames > 0) {
@@ -1343,7 +1345,9 @@ int main(int argc, char** argv) {
             }
         };
         for (int frame = 0; window.poll_events(); ++frame) {
+#ifdef __ANDROID__
             const auto viewer_cpu_start = std::chrono::steady_clock::now();
+#endif
             if (opts.frames && frame == timed_from) timed_start = std::chrono::steady_clock::now();
             if (opts.frames && frame >= opts.frames) {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - timed_start).count();
@@ -1511,9 +1515,13 @@ int main(int argc, char** argv) {
                 view = fog_frame.view;
             }
             vk.set_gpu_timing(opts.gpu_timing);
+#ifdef __ANDROID__
             const auto viewer_wait_start = std::chrono::steady_clock::now();
+#endif
             auto f = vk.begin_frame_commands();
+#ifdef __ANDROID__
             const auto viewer_wait_end = std::chrono::steady_clock::now();
+#endif
             if (!f) {
                 if (ui_layer) ui_layer->end_frame_without_render();
                 continue;
@@ -1815,6 +1823,7 @@ int main(int argc, char** argv) {
                 plate_ui->render(*f);
             }
             if (ui_layer) ui_layer->render(*f);
+#ifdef __ANDROID__
             const auto viewer_cpu_end = std::chrono::steady_clock::now();
             const bool timing_now = (opts.frames && frame >= timed_from) ||
                                     (opts.bench_frames > 0 && !bench.times().empty());
@@ -1824,6 +1833,7 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double, std::milli>(viewer_cpu_end - viewer_wait_end).count();
                 ++cpu_work_frames;
             }
+#endif
             vk.end_frame(*f);
 #ifdef __ANDROID__
             if (frame == 10) vk.flush_pipeline_cache();
