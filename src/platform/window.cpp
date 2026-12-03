@@ -141,6 +141,11 @@ Window::Window(const WindowDesc& desc) {
     // would otherwise put SDL in relative mode by itself on Wayland, holding the cursor until something left it;
     // relative mode is only ever mouse look's and the window cursor's here (platform/mouse_capture.h).
     SDL_SetHint(SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE, "0");
+#ifdef __ANDROID__
+    // Lock Android strictly to landscape (normal + 180-degree reverse landscape)
+    // before window creation so SDL3 never promotes resizable windows to FULL_USER.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     // A release's own MoltenVK (macOS has no system Vulkan). SDL loads Vulkan when it makes the window, from this
     // hint's path; without it SDL and volk would only look in the system's folders.
     if (const auto lib = bundled_vulkan_library(install_dir()); !lib.empty()) {
