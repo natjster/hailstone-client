@@ -115,8 +115,22 @@ jobs:
           echo "triune_addon_tag=${TRIUNE_TAG}" >> "$GITHUB_OUTPUT"
           echo "allow_nms_fallback=${ALLOW_FALLBACK}" >> "$GITHUB_OUTPUT"
 
+          # Scheduled runs never use the NMS-only fallback, so they can only build once the
+          # Triune release ships an Android arm64 zip. Until then, skip instead of failing.
+          HAS_ANDROID_ZIP="true"
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$ALLOW_FALLBACK" != "true" ]; then
+            ANDROID_ZIPS=$(gh api "repos/projecthailstone/hailstone-projecttriune-addon/releases/tags/${TRIUNE_TAG}" \
+              --jq '[.assets[].name | select(contains("android-arm64") and endswith(".zip"))] | length')
+            if [ "$ANDROID_ZIPS" = "0" ]; then
+              HAS_ANDROID_ZIP="false"
+            fi
+          fi
+
           if [ "$EVENT_NAME" != "schedule" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_ANDROID_ZIP" != "true" ]; then
+            echo "::notice::Triune ${TRIUNE_TAG} has no Android arm64 zip, so the scheduled build is skipped. Run this workflow by hand with allow_nms_fallback to build without it."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           elif [ "$CLIENT_SHA" != "$PREV_CLIENT" ] || [ "$NMS_SHA" != "$PREV_NMS" ] || [ "$TRIUNE_TAG" != "$PREV_TRIUNE" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
